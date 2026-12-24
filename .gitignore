@@ -1,0 +1,19 @@
+# Binaries and test output
+*.exe
+*.test
+*.out
+coverage.html
+
+# Go workspace: use one locally to build against a worklease checkout
+go.work
+go.work.sum
+
+# Editors and OS
+.idea/
+.vscode/
+*.swp
+.DS_Store
+
+# Local Claude settings
+CLAUDE.local.md
+.claude/settings.local.json
