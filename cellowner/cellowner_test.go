@@ -1136,6 +1136,49 @@ func (h hungLedger) VerifyFrom(ctx context.Context, cp CellCheckpoint, _ func())
 	return cp, stall(ctx, h.at == "verify_tail")
 }
 
+// hungAckers stalls in the serving loop, not in the takeover.
+type hungAckers struct{ steps }
+
+func (hungAckers) Ackers(ctx context.Context, _ uint64, r []string) []string {
+	<-ctx.Done()
+	return r
+}
+
+// failingServer loses its database after a while.
+type failingServer struct{ server }
+
+func (failingServer) Serve(ctx context.Context, _ uint64, _ CellCheckpoint) error {
+	sleep(ctx, 500*time.Millisecond)
+	return errors.New("three batches in a row failed")
+}
+
+// A disk that stalls while the cell serves, under the call that keeps the
+// acknowledging set, doesn't hold the cell: the owner still hears that Serve
+// failed, and the other provider takes over. (v1.25: it never did.)
+func TestHungAckersGivesWay(t *testing.T) {
+	be := memory.New()
+	var mu sync.Mutex
+	var calls []string
+	mk := func(p string, prom Promoter, s Server) *Owner {
+		return New(Config{CellID: "17", Provider: p, Gen: gen{}, Lease: newLease(t, be, p), Ledger: ledger{}, Promoter: prom,
+			Dir: &dir{home: "A", rev: 1}, Server: s, Recorder: &rec{}, Log: slog.New(&logCount{})})
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	a := mk("A", hungAckers{steps{name: "A", mu: &mu, calls: &calls}}, failingServer{})
+	b := mk("B", steps{name: "B", mu: &mu, calls: &calls}, server{})
+	a.every, b.every = 200*time.Millisecond, 200*time.Millisecond
+	go func() { _ = Supervise(ctx, a) }()
+	time.Sleep(100 * time.Millisecond)
+	go func() { _ = Supervise(ctx, b) }()
+	time.Sleep(3 * time.Second)
+	mu.Lock()
+	defer mu.Unlock()
+	if count(calls, "B:promote") != 1 {
+		t.Fatalf("%v: want B to take the cell", calls)
+	}
+}
+
 // longTail takes four step limits to read the log, but never stands still.
 type longTail struct{ ledger }
 
