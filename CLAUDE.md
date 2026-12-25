@@ -1,6 +1,6 @@
 # Working in this repo
 
-A prototype. Its job is to answer open questions in the ledger design (v1.21), not to become the product. Prefer the smallest code that answers the question.
+A prototype. Its job is to answer open questions in the ledger design (v1.25), not to become the product. Prefer the smallest code that answers the question.
 
 ## Commands
 
@@ -9,7 +9,7 @@ A prototype. Its job is to answer open questions in the ledger design (v1.21), n
 
 ## Rules
 
-- Branch from `main` and open a pull request. Never push to `main`, force-push or merge.
+- Branch from `dev` and open a pull request into `dev`. `main` only receives promotions from `dev`. Never push to `dev` or `main`, force-push or merge.
 - Branch names: `feat/`, `fix/`, `chore/`, `docs/`, `probe/`.
 - Commit messages: an imperative subject and an optional bulleted body. No co-author lines, attribution or mention of AI tools, in commits or pull requests.
 - `cellowner/`, `consumer/` and `ledger/` started as exact copies of the design's code. When you change behavior there, say in the pull request which design section it affects.
