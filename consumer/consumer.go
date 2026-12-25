@@ -3,7 +3,7 @@
 // (consumer, cell) holds a worklease lease; its checkpoint is the last
 // sequence number it applied and the newest writer epoch it has seen.
 //
-// Seven properties, each from one mechanism:
+// Nine properties, each from one mechanism:
 //   - Never miss an event: the sequence is gap-free (outbox_seq per cell, or
 //     tenant_seq per (cell, tenant)), so a jump is visible on the next event,
 //     and a head marker on every topic every few seconds names the last number
@@ -18,6 +18,9 @@
 //     own state reports its watermark, and the run starts from the lower of
 //     that and the etcd checkpoint. It also gets the fence value before
 //     anything else, so its store can refuse a fenced instance.
+//   - Never let a long gap stop the housekeeping: checkpoints, home changes and
+//     the hand-back are handled between the rows of a gap too.
+//   - Never skip an event a handler calls poison: hold the stream and page.
 //   - Run at home: candidates watch where the consumer's home is and poll fast
 //     there; a holder elsewhere hands the cell back after HandBackAfter and
 //     stays out of the race for Cooldown, so the home candidate wins.
@@ -50,9 +53,10 @@ type Event struct {
 	Payload   []byte
 }
 
-// HeadKind marks a head marker, not an outbox row. The relay publishes one on
-// every topic every few seconds, carrying the last number it has published
-// there (OutboxSeq on a cell topic, TenantSeq on a tenant topic). A head above
+// HeadKind marks a head marker, not an outbox row. Whoever publishes a topic
+// (the relay for a cell topic, a bank's own publisher for its topic) writes one there
+// every few seconds, carrying the last number it has published
+// (OutboxSeq on a cell topic, TenantSeq on a tenant topic). A head above
 // the position is a gap and is filled like any other; a marker is never applied.
 const HeadKind = "stream.head"
 
@@ -60,10 +64,10 @@ const HeadKind = "stream.head"
 // tenant "" is the cell stream (every tenant, by outbox_seq, needs an
 // all-tenant grant); otherwise the tenant's stream (by tenant_seq). Losing one
 // provider's log is not an error; it reports an error only when none can be
-// read. The implementation maps sequence numbers to each log's offsets. The
-// relay advances its high-water mark only after every topic for a row has
-// acknowledged it, so a relay crash re-publishes rows, which are dropped here
-// as duplicates, rather than losing one topic's copy.
+// read. The implementation maps sequence numbers to each log's offsets. Every
+// topic has its own high-water mark, advanced only when that topic has
+// acknowledged a row. So a publisher's crash re-publishes rows, which are
+// dropped here as duplicates, and one broken topic never holds back another.
 type Logs interface {
 	Subscribe(ctx context.Context, cellID, tenant string, from uint64) (<-chan Event, <-chan error)
 }
@@ -77,9 +81,10 @@ type Gaps interface {
 
 // Owners says where this consumer's home is now, with the revision it read.
 // For a stateful consumer it is the provider that holds its state's writable
-// copy (fraud: the cell's partition); for the others, the provider that serves
-// the cell (the directory's owner). OwnerChanged is closed on the first change
-// after afterRev (0: after now), on a watch error, or when ctx is done.
+// copy, as its own store reports it (fraud: the cell's partition); for the
+// others, the provider that serves the cell (the directory's owner).
+// OwnerChanged is closed on the first change after afterRev (0: after now), on
+// a watch error, or when ctx is done.
 type Owners interface {
 	OwnerProvider(ctx context.Context, cellID string) (provider string, rev int64, err error)
 	OwnerChanged(ctx context.Context, cellID string, afterRev int64) <-chan struct{}
@@ -100,15 +105,23 @@ var (
 	ErrGapStuck          = errors.New("gap rows still not published after the wait limit")
 	ErrSequenceRegressed = errors.New("a newer epoch reused a sequence number at or below the position")
 	ErrHandedBack        = errors.New("handed the cell back to a candidate at home")
+	// ErrPoison is what a handler returns, wrapped, for an event it can never
+	// apply and must not skip. Run then holds the cell and pages. A handler that
+	// serves several banks from its own store (fraud) should hold only that
+	// event's bank there and return nil, so the others go on (design §5.8). Any
+	// other Apply error releases the cell and is retried with backoff.
+	ErrPoison = errors.New("event can't be applied and must not be skipped")
 
 	errOwnerChanged = errors.New("the consumer's home changed while waiting: re-poll")
 	errLeaseStore   = errors.New("consumer lease store unavailable")
+	errHandBack     = errors.New("held outside home long enough")
 )
 
 const (
 	gapWaitLimit = 30 * time.Second // "not yet published" longer than this is not normal
 	gapPage      = 10_000           // rows per gap-server call, so a long gap is never loaded at once
 	maxHandBack  = time.Hour        // the hand-back interval doubles up to this while nobody at home takes the cell
+	homeRetry    = 5 * time.Second  // a waiting candidate that couldn't read its home tries again after this
 )
 
 // Handler applies one event. It must be idempotent by EventID.
@@ -127,12 +140,10 @@ type Positioned interface {
 // gets the fence value (the lease store's generation × 2^48 + the lease's
 // token) before Position and before any Apply. The store raises its
 // per-partition fence to it and refuses writes with a lower one, as cell_fence
-// does for the ledger (§4.3). Begin also handles a provider loss: if the
-// partition's writable copy has been unreachable for 5 s and the directory
-// shows the cell served in this instance's provider, it promotes the local
-// replica, raises its fence and records the partition's new provider, so the
-// lost copy can only rejoin as a replica (design §5.8). Store calls time out
-// at 2 s, well inside the lease window.
+// does for the ledger (§4.3). Begin never moves the store's writable copy: the
+// store owns its own failover. Begin asks once a second, for up to 30 s, until
+// a writable copy answers, then returns an error (design §5.8). Store calls
+// time out at 2 s, well inside the lease window.
 type Fenced interface {
 	Begin(ctx context.Context, cellID string, fence uint64) error
 }
@@ -146,6 +157,7 @@ type Recorder interface {
 	GapUnfillable(consumer, cell string)             // consumer_gap_unfillable_total: pages
 	GapWaitExceeded(consumer, cell string)           // consumer_gap_wait_exceeded_total: warns
 	SequenceRegressed(consumer, cell string)         // consumer_sequence_regressed_total: pages
+	PoisonHeld(consumer, cell string)                // consumer_poison_held_total: pages
 	HandedBack(consumer, cell string)                // consumer_handbacks_total
 	OutsideHome(consumer, cell string, outside bool) // consumer_leases_outside_home
 	LeaseStoreError(consumer, cell string)           // consumer_lease_store_errors_total
@@ -207,7 +219,8 @@ func fenceOf(gen uint16, token uint64) (uint64, error) {
 // the poll interval for the whole wait. The home is read first and watched
 // from that revision, so a change between the two isn't missed. If the
 // directory can't answer, it polls as a remote candidate and doesn't watch,
-// so a broken directory can't make it re-enter in a loop.
+// so a broken directory can't make it re-enter in a loop; it reads the home
+// again after homeRetry.
 func (k *Consumer) acquire(ctx context.Context, workID string) (worklease.Token, error) {
 	c := k.c
 	poll, rev, watch := c.RemotePoll, int64(0), false
@@ -221,7 +234,9 @@ func (k *Consumer) acquire(ctx context.Context, workID string) (worklease.Token,
 	}
 	acqCtx, stopWait := context.WithCancel(ctx)
 	defer stopWait()
-	if watch {
+	if !watch {
+		defer time.AfterFunc(homeRetry, stopWait).Stop()
+	} else {
 		moved := c.Owners.OwnerChanged(acqCtx, c.CellID, rev)
 		go func() {
 			select {
@@ -250,8 +265,9 @@ func (k *Consumer) acquire(ctx context.Context, workID string) (worklease.Token,
 // Run consumes the cell until ctx is cancelled (ExitFinished), the cell is
 // handed back (ExitFinished, then ErrHandedBack), or something fails
 // (ExitAbandoned, checkpoint at the last applied event). Call it through
-// Supervise. A broken or regressed sequence is the exception: Run holds the
-// lease and pages instead of releasing, so no successor repeats the failure.
+// Supervise. A broken or regressed sequence, or a poison event, is the
+// exception: Run holds the lease and pages instead of releasing, so no
+// successor repeats the failure.
 func (k *Consumer) Run(ctx context.Context) error {
 	c := k.c
 	workID := "consumer/" + c.Name + "/cell/" + c.CellID
@@ -309,10 +325,6 @@ func (k *Consumer) Run(ctx context.Context) error {
 
 	next := pos.Applied + 1
 	maxEpoch := pos.Epoch
-	// A checkpoint written before positions carried an epoch decodes as epoch 0.
-	// Treat that as unknown until the first apply, so a republished duplicate
-	// isn't mistaken for a regressed sequence.
-	epochKnown := pos.Epoch != 0 || pos.Applied == 0
 	at := func() Position { return Position{Applied: next - 1, Epoch: maxEpoch} }
 	events, errs := c.Logs.Subscribe(renewCtx, c.CellID, c.Tenant, next)
 	tick := time.NewTicker(c.Every)
@@ -365,9 +377,36 @@ func (k *Consumer) Run(ctx context.Context) error {
 		c.Recorder.OutsideHome(c.Name, c.CellID, false)
 	}()
 
-	hold := func(err error) error {
-		<-renewCtx.Done() // until an operator cancels ctx, or the lease is lost
-		return k.finish(ctx, renewCtx, stop, tok, at(), err)
+	checkpoint := func() error {
+		err := c.Lease.Checkpoint(renewCtx, tok, mustJSON(at()))
+		if errors.Is(err, worklease.ErrFenced) {
+			return worklease.ErrFenced
+		}
+		if err != nil && renewCtx.Err() == nil {
+			c.Recorder.CheckpointFailed(c.Name, c.CellID) // a lease-store blip: retry next tick
+		}
+		return nil
+	}
+	moved := func() { ownerMoved, rearm = nil, time.After(100*time.Millisecond) }
+	// housekeep does what is due and doesn't block. The main loop does the same
+	// work while it waits for events; this is for the middle of a long gap.
+	housekeep := func() error {
+		for {
+			select {
+			case <-tick.C:
+				if err := checkpoint(); err != nil {
+					return err
+				}
+			case <-ownerMoved:
+				moved()
+			case <-rearm:
+				watch()
+			case <-handBack:
+				return errHandBack
+			default:
+				return nil
+			}
+		}
 	}
 	apply := func(e Event) error {
 		if err := c.Handler.Apply(renewCtx, e); err != nil {
@@ -375,12 +414,13 @@ func (k *Consumer) Run(ctx context.Context) error {
 		}
 		c.Recorder.Applied(c.Name, c.CellID, e)
 		next++
-		maxEpoch, epochKnown = max(maxEpoch, e.Epoch), true
+		maxEpoch = max(maxEpoch, e.Epoch)
 		return nil
 	}
 	// catchUp fetches and applies everything up to and including to, a page
 	// at a time. Rows stranded in a lost provider's log, or not here yet:
-	// never wait on the log.
+	// never wait on the log. A gap can take hours to apply, so it keeps the
+	// checkpoint moving and still hands the cell back when that is due.
 	catchUp := func(to uint64) error {
 		n := 0
 		for next <= to {
@@ -392,87 +432,97 @@ func (k *Consumer) Run(ctx context.Context) error {
 				if err := apply(m); err != nil {
 					return err
 				}
+				n++
+				if err := housekeep(); err != nil {
+					return err
+				}
 			}
-			n += len(missing)
 		}
 		c.Recorder.Backfilled(c.Name, c.CellID, n)
 		return nil
 	}
-	gapFailed := func(err error) error {
+	// handle applies one event, or fills the gap it exposes.
+	handle := func(e Event) error {
+		s := k.seq(e)
 		switch {
-		case errors.Is(err, ErrNoSuchRows), errors.Is(err, ErrGapUnfilled):
-			// The sequence itself is broken (§5.2). A successor would fail
-			// the same way: hold the cell and page.
-			c.Recorder.GapUnfillable(c.Name, c.CellID)
-			return hold(err)
-		case errors.Is(err, ErrGapStuck):
-			c.Recorder.GapWaitExceeded(c.Name, c.CellID)
+		case e.Kind == HeadKind:
+			// The tail check: every number up to the head was published, so
+			// any above the position is a gap, even with no later event.
+			if s >= next {
+				return catchUp(s)
+			}
+			return nil
+		case s < next && e.Epoch > maxEpoch:
+			// A newer owner never reuses a number: the sequence went back.
+			return fmt.Errorf("%w: seq %d at epoch %d, position %d at epoch %d",
+				ErrSequenceRegressed, s, e.Epoch, next-1, maxEpoch)
+		case s < next:
+			c.Recorder.Duplicate(c.Name, c.CellID) // the other provider's log, or a republish
+			return nil
+		case s > next:
+			if err := catchUp(s - 1); err != nil {
+				return err
+			}
 		}
-		return k.finish(ctx, renewCtx, stop, tok, at(), err)
+		return apply(e)
 	}
-
-	for {
-		select {
-		case <-renewCtx.Done():
+	// leave ends the run. Three failures would only repeat in a successor, so
+	// they hold the lease and page instead of releasing it.
+	leave := func(err error) error {
+		held := true
+		switch {
+		case renewCtx.Err() != nil: // stopped, fenced, or out of lease window
 			if errors.Is(context.Cause(renewCtx), worklease.ErrLeaseWindowExhausted) {
 				c.Recorder.LeaseStoreError(c.Name, c.CellID) // renewal kept failing
 			}
 			return k.finish(ctx, renewCtx, stop, tok, at(), nil)
-		case err := <-errs:
-			return k.finish(ctx, renewCtx, stop, tok, at(), err)
-		case <-ownerMoved:
-			ownerMoved, rearm = nil, time.After(100*time.Millisecond)
-		case <-rearm:
-			watch()
-		case <-handBack:
+		case errors.Is(err, errHandBack):
 			if err := k.finish(ctx, renewCtx, stop, tok, at(), nil); err != nil {
 				return err
 			}
 			c.Recorder.HandedBack(c.Name, c.CellID)
 			return ErrHandedBack
+		case errors.Is(err, ErrNoSuchRows), errors.Is(err, ErrGapUnfilled):
+			c.Recorder.GapUnfillable(c.Name, c.CellID) // the sequence itself is broken (§5.2)
+		case errors.Is(err, ErrSequenceRegressed):
+			c.Recorder.SequenceRegressed(c.Name, c.CellID)
+		case errors.Is(err, ErrPoison):
+			c.Recorder.PoisonHeld(c.Name, c.CellID)
+		case errors.Is(err, ErrGapStuck):
+			c.Recorder.GapWaitExceeded(c.Name, c.CellID)
+			held = false
+		default:
+			held = false
+		}
+		if held {
+			<-renewCtx.Done() // until an operator cancels ctx, or the lease is lost
+		}
+		return k.finish(ctx, renewCtx, stop, tok, at(), err)
+	}
+
+	for {
+		var err error
+		select {
+		case <-renewCtx.Done():
+			return leave(nil)
+		case err = <-errs:
+			return leave(err)
 		case <-tick.C:
-			if err := c.Lease.Checkpoint(renewCtx, tok, mustJSON(at())); err != nil {
-				if errors.Is(err, worklease.ErrFenced) {
-					stop()
-					return worklease.ErrFenced
-				}
-				if renewCtx.Err() == nil {
-					c.Recorder.CheckpointFailed(c.Name, c.CellID) // a lease-store blip: retry next tick
-				}
-			}
+			err = checkpoint()
+		case <-ownerMoved:
+			moved()
+		case <-rearm:
+			watch()
+		case <-handBack:
+			err = errHandBack
 		case e, ok := <-events:
 			if !ok {
-				return k.finish(ctx, renewCtx, stop, tok, at(), errors.New("subscription closed"))
+				return leave(errors.New("subscription closed"))
 			}
-			s := k.seq(e)
-			if e.Kind == HeadKind {
-				// The tail check: every number up to the head was published, so
-				// any above the position is a gap, even with no later event.
-				if s >= next {
-					if err := catchUp(s); err != nil {
-						return gapFailed(err)
-					}
-				}
-				continue
-			}
-			if s < next {
-				if epochKnown && e.Epoch > maxEpoch {
-					// A newer owner never reuses a number: the sequence went back.
-					c.Recorder.SequenceRegressed(c.Name, c.CellID)
-					return hold(fmt.Errorf("%w: seq %d at epoch %d, position %d at epoch %d",
-						ErrSequenceRegressed, s, e.Epoch, next-1, maxEpoch))
-				}
-				c.Recorder.Duplicate(c.Name, c.CellID) // the other provider's log, or a republish
-				continue
-			}
-			if s > next {
-				if err := catchUp(s - 1); err != nil {
-					return gapFailed(err)
-				}
-			}
-			if err := apply(e); err != nil {
-				return k.finish(ctx, renewCtx, stop, tok, at(), err)
-			}
+			err = handle(e)
+		}
+		if err != nil {
+			return leave(err)
 		}
 	}
 }
