@@ -15,7 +15,7 @@ type Entry struct {
 	TxnID      string // deterministic from the idempotency key (#15)
 	AccountID  string
 	Amount     Money  // signed: debit < 0, credit > 0
-	Kind       string // posting, reversal, sweep, migration, cutoff (a zero-amount statement marker)
+	Kind       string // posting, reversal, sweep, migration, cutoff (a zero-amount statement marker, with no parent transaction)
 	Reverses   string // TxnID of the original for a reversal, else empty
 	PostedAt   time.Time
 	Epoch      uint64 // fencing token of the owner that wrote it
@@ -28,8 +28,9 @@ type Entry struct {
 }
 
 // Hash chains an entry to its predecessor and covers every field of the row.
-// Fields are length-prefixed so no two different entries encode to the same bytes. Each provider's replica
-// recomputes this independently; equal heads at a checkpoint prove equal history.
+// Fields are length-prefixed so no two different entries encode to the same
+// bytes. Each provider's replica recomputes this independently; equal heads at
+// a checkpoint prove equal history.
 func (e Entry) Hash() [32]byte {
 	h := sha256.New()
 	h.Write(e.PrevHash[:])

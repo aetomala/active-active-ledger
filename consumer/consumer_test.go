@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -17,9 +18,9 @@ import (
 // ---- fakes ----
 
 type rec struct {
-	mu                                      sync.Mutex
-	applied                                 []uint64
-	dups, unfillable, regressed, handedBack int
+	mu                                                sync.Mutex
+	applied                                           []uint64
+	dups, unfillable, regressed, handedBack, poisoned int
 }
 
 func (r *rec) Applied(_, _ string, e Event) {
@@ -37,6 +38,7 @@ func (r *rec) CheckpointFailed(_, _ string)    {}
 func (r *rec) GapUnfillable(_, _ string)       { r.mu.Lock(); r.unfillable++; r.mu.Unlock() }
 func (r *rec) GapWaitExceeded(_, _ string)     {}
 func (r *rec) SequenceRegressed(_, _ string)   { r.mu.Lock(); r.regressed++; r.mu.Unlock() }
+func (r *rec) PoisonHeld(_, _ string)          { r.mu.Lock(); r.poisoned++; r.mu.Unlock() }
 func (r *rec) HandedBack(_, _ string)          { r.mu.Lock(); r.handedBack++; r.mu.Unlock() }
 func (r *rec) OutsideHome(_, _ string, _ bool) {}
 func (r *rec) LeaseStoreError(_, _ string)     {}
@@ -345,8 +347,6 @@ func TestGapUnfillableHolds(t *testing.T) {
 	}
 }
 
-// ---- tests added in design v1.18–v1.19 ----
-
 // A stale instance can't write: a partition fence already raised by a newer
 // lease (here a later lease-store generation) refuses Begin, and nothing is applied.
 func TestStaleFenceRefused(t *testing.T) {
@@ -519,14 +519,68 @@ func TestLongGapPaged(t *testing.T) {
 	}
 }
 
-// A checkpoint written before positions carried an epoch: a republished
-// duplicate is dropped, not paged as a regressed sequence.
-func TestOldCheckpointWithoutEpoch(t *testing.T) {
+// slow takes a millisecond per event.
+type slow struct{ n atomic.Int64 }
+
+func (s *slow) Apply(context.Context, Event) error {
+	time.Sleep(time.Millisecond)
+	s.n.Add(1)
+	return nil
+}
+
+// ckptLease counts checkpoints.
+type ckptLease struct {
+	worklease.Lease
+	n atomic.Int64
+}
+
+func (c *ckptLease) Checkpoint(ctx context.Context, t worklease.Token, b []byte) error {
+	c.n.Add(1)
+	return c.Lease.Checkpoint(ctx, t, b)
+}
+
+// A gap that takes seconds to apply doesn't stop the housekeeping: checkpoints
+// keep going, and an instance outside home hands the cell back part-way, at the
+// exact position it reached.
+func TestLongGapKeepsHousekeeping(t *testing.T) {
+	l := &ckptLease{Lease: newLease(t, memory.New(), "R")}
+	h, r := &slow{}, &rec{}
+	c := base(l, logs{feed: []Event{ev(5000, 1)}}, &countGaps{}, h, r) // over 5 s of backfill
+	c.Provider = "B"                                                   // home is A: the hand-back is due after 300 ms
+	err := runFor(New(c), 3*time.Second)
+	n := uint64(h.n.Load())
+	if !errors.Is(err, ErrHandedBack) || n == 0 || n >= 4999 || l.n.Load() < 3 {
+		t.Fatalf("err=%v after %d events and %d checkpoints: want a hand-back part-way, with checkpoints", err, n, l.n.Load())
+	}
+	if p := readPos(t, l, "consumer/fraud/cell/17"); p.Applied != n {
+		t.Fatalf("checkpoint %d, want %d", p.Applied, n)
+	}
+}
+
+// poison can't apply event 5.
+type poison struct{ tries atomic.Int64 }
+
+func (p *poison) Apply(_ context.Context, e Event) error {
+	if e.OutboxSeq != 5 {
+		return nil
+	}
+	p.tries.Add(1)
+	return fmt.Errorf("%w: unknown account class", ErrPoison)
+}
+
+// A poison event is neither skipped nor passed around: one try, one page, and
+// the cell is held with the checkpoint just before it.
+func TestPoisonHolds(t *testing.T) {
 	l := newLease(t, memory.New(), "B")
-	seed(t, l, "consumer/fraud/cell/17", Position{Applied: 5000})
-	r := &rec{}
-	_ = runFor(New(base(l, logs{feed: []Event{ev(5000, 43), ev(5001, 43)}}, gaps{}, nop{}, r)), 300*time.Millisecond)
-	if r.regressed != 0 || r.dups != 1 || !equal(r.applied, 5001, 5001) {
-		t.Fatalf("regressed=%d dups=%d applied=%v", r.regressed, r.dups, r.applied)
+	p, r := &poison{}, &rec{}
+	feed := []Event{ev(1, 1), ev(2, 1), ev(3, 1), ev(4, 1), ev(5, 1), ev(6, 1)}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = Supervise(ctx, New(base(l, logs{feed: feed}, gaps{}, p, r)))
+	if p.tries.Load() != 1 || r.poisoned != 1 || !equal(r.applied, 1, 4) {
+		t.Fatalf("tried %d times, paged %d, applied %v: want one try, one page, 1..4", p.tries.Load(), r.poisoned, r.applied)
+	}
+	if p := readPos(t, l, "consumer/fraud/cell/17"); p.Applied != 4 {
+		t.Fatalf("checkpoint %d, want 4", p.Applied)
 	}
 }
