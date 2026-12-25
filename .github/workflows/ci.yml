@@ -42,5 +42,9 @@ jobs:
       - name: Test (race)
         run: make test
 
+      - name: The probes compile
+        run: go vet ./...
+        working-directory: probes
+
       - name: Module files are tidy
         run: make tidy
