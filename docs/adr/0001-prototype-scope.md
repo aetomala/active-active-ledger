@@ -1,6 +1,6 @@
 # ADR-0001: The prototype answers questions and is disposable
 
-**Status:** Proposed
+**Status:** Superseded by [ADR-0004](0004-build-in-this-repo.md)
 **Date:** 2026-12-24
 
 ## Context

@@ -1,5 +1,3 @@
-github.com/aetomala/worklease v1.0.1 h1:31o3ak+s4tOnlzU++lWyW6lMf0Zm9dGo0Og6Q143Q+g=
-github.com/aetomala/worklease v1.0.1/go.mod h1:jWT7ulntSPRNIczYqAGbav31Xq/GLIndPccIwt2+2iA=
 github.com/jackc/pgpassfile v1.0.0 h1:/6Hmqy13Ss2zCq62VdNG8tM1wchn8zjSGOBJ6icpsIM=
 github.com/jackc/pgpassfile v1.0.0/go.mod h1:CEx0iS5ambNFdcRtxPj5JhEz+xB6uRky5eyVu/W2HEg=
 github.com/jackc/pgservicefile v0.0.0-20240606120523-5a60cdf6a761 h1:iCEnooe7UlwOQYpKFhBabPMi4aNAfoODPEFNiAnClxo=

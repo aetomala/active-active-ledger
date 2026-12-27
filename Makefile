@@ -5,7 +5,7 @@ PKG := ./...
 build:
 	go build $(PKG)
 
-# One package at a time: the hand-back and rehome tests depend on timing.
+# One package at a time: tests that measure time fail falsely in parallel.
 test:
 	go test -race -p 1 $(PKG)
 

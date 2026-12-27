@@ -11,7 +11,7 @@ A bank ledger that starts as one small part in one place and grows, step by step
 | `consumers.md` | The event contract, fraud, notifications, statements. Written when step 2 needs it |
 | `cards.md` | Card approvals while a cell is paused. Written when a bank that issues cards needs it |
 
-Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probes/). A number here is an **estimate** unless it links to a probe or says that it was measured. §16 maps the sections of the earlier design (v1.26), which the code comments still cite.
+Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probes/). A number here is an **estimate** unless it links to a probe or says that it was measured. §16 maps the sections of the earlier design (v1.26), which the probe results still cite.
 
 ---
 
@@ -137,7 +137,7 @@ flowchart LR
 | Part | Job | From step |
 |---|---|---|
 | **Writer** | Turns requests into batches and commits them. Runs the relay in the same process | 0 |
-| **Owner** (`cellowner`) | Holds the lease, runs a takeover or a handoff, and starts and stops the writer | 1 |
+| **Owner** | Holds the lease, runs a takeover or a handoff, and starts and stops the writer | 1 |
 | **Agent** | Changes the role of one PostgreSQL copy when the owner says so (§6.4) | 1 |
 | **Lease store** | etcd. Decides who may own a cell. [worklease](https://github.com/aetomala/worklease) is the library on top | 1 |
 | **Repair job** | Rebuilds copies that a takeover left unfit (§6.8) | 1 |
@@ -307,11 +307,9 @@ Takeover comes before many cells because it is the riskiest part, and one cell i
 
 ### Step 1: takeover
 
-**Build:** the agent, `cellowner` against real PostgreSQL and etcd, the repair job, planned handoff.
+**Build:** the agent, the owner, the repair job, planned handoff.
 
 **Needs:** worklease v1.1.0 and a disk for etcd that flushes in under 4 ms (§6.2).
-
-**Still missing in `cellowner`:** the pause close to the end of the lease (§6.2). Today it serves until the lease ends.
 
 **Done when** a location that stops, freezes, slows down or loses its network costs one pause within the target and no confirmed posting. That is probes P-7, P-8, P-1, P-4 and P-9.
 
@@ -593,7 +591,7 @@ One agent runs next to each copy. The split is strict: **the owner decides, the 
 
 **What it remembers,** in a file next to the data directory, because a copy's database is read-only:
 
-- the highest epoch it has obeyed. A command with a lower one is refused, and a new one is saved *before* the command runs (`Gate` in `cellowner`);
+- the highest epoch it has obeyed. A command with a lower one is refused, and a new one is saved *before* the command runs;
 - the epochs at which this copy was promoted, and the one it last followed. Only a rewind or a rebuild clears them.
 
 | Command | Effect | Repeating it |
@@ -801,7 +799,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 - `event_id` is UUIDv5 of `txn_id` with `cell + ":" + kind`. A cross-cell transfer makes an event in each cell, so `txn_id` alone would make one look like a copy of the other.
 - Delivery is at least once. A consumer makes its effect idempotent by `event_id`.
 
-`consumers.md` will hold the full contract. The `consumer` package already does the merging, the gap filling and the checkpoints.
+`consumers.md` will hold the full contract.
 
 ---
 
@@ -955,14 +953,14 @@ An independent review found these. Don't build a later step from the text above 
 
 ## 16. Where the earlier sections went
 
-Code comments and probe results cite design v1.26.
+Probe results and some code comments cite design v1.26.
 
 | v1.26 | Here |
 |---|---|
 | §3.3 | §7 |
 | §4.2 | §6.2, §6.3 |
 | §4.3 | §5.4 |
-| §4.4 | §5.3, §5.5, §6; the code is in `cellowner` |
+| §4.4 | §5.3, §5.5, §6 |
 | §4.5 | §6.4–§6.8 |
 | §5.1, §5.2 | §5.2, §10 |
 | §5.3 | §5.6 |

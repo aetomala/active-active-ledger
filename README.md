@@ -1,22 +1,22 @@
 # active-active-ledger
 
-A prototype of a ledger that takes writes in more than one cloud provider, while each account still has exactly one writer. It exists to answer questions the design can't answer on paper. It isn't production code.
+A bank ledger that grows from one database into one that takes writes in two cloud providers, while each account still has exactly one writer.
 
-The design is in [`docs/design/`](docs/design/ledger.md). Section references such as §4.4 in the code point to an earlier version, v1.26. [`ledger.md` §16](docs/design/ledger.md#16-where-the-earlier-sections-went) maps them.
+**Status:** the design is ready for step 0. No product code exists yet.
+
+The design is in [`docs/design/`](docs/design/ledger.md). Section references such as §4.4 in the probe results point to an earlier version, v1.26. [`ledger.md` §16](docs/design/ledger.md#16-where-the-earlier-sections-went) maps them.
 
 ## What's here
 
 | Path | What it is |
 |---|---|
-| `cellowner/` | The single writer for one ledger cell: lease, fencing, promotion order, handoff (§4.4) |
-| `consumer/` | One downstream consumer for one cell: resume, gap fill, hand-back (§13.1) |
-| `ledger/` | Money in minor units, entries and the hash chain (§5.3, §5.4) |
+| `ledger/` | Money in minor units, entries and the hash chain ([`ledger.md` §5.6](docs/design/ledger.md#56-money)) |
 | `model/` | An exhaustive check of the flip and rollback version rules (§6.1 rule 7, §13.4). `python3 model/flip.py 9` |
 | `probes/` | One folder per question, with how it was measured and the result |
 | `docs/design/` | The design: the ledger, and the migration from an existing one |
-| `docs/adr/` | Decisions made while prototyping |
+| `docs/adr/` | Decisions |
 
-`cellowner` and `consumer` run against interfaces. Their tests use fakes and [worklease](https://github.com/aetomala/worklease)'s in-memory backend, so nothing here has touched PostgreSQL, etcd or Kafka yet.
+An earlier prototype of the writer and a consumer was removed. [ADR-0004](docs/adr/0004-build-in-this-repo.md) says why, and where to find it.
 
 ## Build and test
 
@@ -24,7 +24,7 @@ The design is in [`docs/design/`](docs/design/ledger.md). Section references suc
 make ci
 ```
 
-The tests run one package at a time (`-p 1`). The hand-back and rehome tests depend on timing and give false failures when packages run in parallel. A full run takes a little over two minutes.
+Tests run one package at a time (`-p 1`), because tests that measure time give false failures in parallel. The probes need a PostgreSQL 17 `bin` directory: see [`probes/README.md`](probes/README.md).
 
 ## Branches
 
