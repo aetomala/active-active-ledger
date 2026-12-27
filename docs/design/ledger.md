@@ -1,6 +1,6 @@
 # Ledger design
 
-**Status:** draft for review. **Date:** 2026-12-26.
+**Status:** §2, §3 and §5 are ready to build step 0 from. The later parts have known problems, listed by step in §15. **Date:** 2026-12-27.
 
 A bank ledger that starts as one small part in one place and grows, step by step, until two cloud providers take writes at the same time. Each account always has exactly one writer. At every step the bank has a ledger that is correct and can be run.
 
@@ -21,7 +21,7 @@ Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probe
 
 - Posts double-entry transfers between accounts of one bank. Many banks (tenants) can share the ledger.
 - Rejects a debit that would take an account below zero, unless the account allows it.
-- Gives every request exactly one result, however often the client retries.
+- Gives every request exactly one result, however often the client retries within 30 days (§5.2).
 - Keeps an audit trail that can't be changed without anyone noticing.
 - Tells other systems about every committed posting, and never misses one.
 - Survives the loss of a server, then a zone, then a whole provider, depending on the step.
@@ -46,23 +46,28 @@ Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probe
 
 ## 2. Rules that never change
 
-Every step keeps all of these. A change that breaks one needs an ADR, and a test should name the rule it checks.
+A rule holds from the step where its parts exist, and no later step may break it. A change to a rule needs an ADR, and a test should name the rule it checks.
 
-| # | Rule |
-|---|---|
-| **R1** | Every account has one home cell, and every cell has one writer at a time |
-| **R2** | Every write to a cell is an item in its writer's batch. Nothing else writes |
-| **R3** | Money moves in balanced entries that are never updated or deleted. A correction is a new entry |
-| **R4** | The idempotency row commits in the same transaction as the money |
-| **R5** | The database itself checks the writer's epoch in every batch. Lease timing decides when to start, never what is safe |
-| **R6** | "Done" means that a copy in another location has the posting on disk |
-| **R7** | A copy's confirmation counts only after the copy has shown the current owner's epoch |
-| **R8** | The recorded set of confirming copies always covers the set in use: record more before using more, use fewer before recording fewer |
-| **R9** | A new owner stops the old primary's copies first, catches up second and promotes third |
-| **R10** | A new owner verifies what is in the log. It never runs a posting again |
-| **R11** | An error on commit means "unknown", never "failed" |
-| **R12** | A cross-cell transfer debits first, and the payee's cell stores its answer once, for both outcomes |
-| **R13** | Sequence numbers have no gaps and never go back |
+| # | Rule | From step |
+|---|---|---|
+| **R1** | Every account has one home cell, and every cell has one writer at a time | 0 |
+| **R2** | Every write to a cell is an item in its writer's batch. Only a new owner's fence (§5.4) is written outside one | 0 |
+| **R3** | Money moves in balanced entries that are never updated or deleted. A correction is a new entry | 0 |
+| **R4** | The idempotency row commits in the same transaction as the money | 0 |
+| **R5** | The database itself checks the writer's epoch in every batch. Lease timing decides when to start, never what is safe | 0 |
+| **R6** | "Done" means that a copy in another location has the posting on disk | 1 |
+| **R7** | A copy's confirmation counts only after the copy has shown the current owner's epoch | 1 |
+| **R8** | The recorded set of confirming copies always covers the set in use: record more before using more, use fewer before recording fewer | 1 |
+| **R9** | A new owner stops the old primary's copies first, catches up second and promotes third | 1 |
+| **R10** | A new owner verifies what is in the log. It never runs a posting again | 1 |
+| **R11** | An error on commit means "unknown", never "failed" | 0 |
+| **R12** | A cross-cell transfer debits first, and the payee's cell stores its answer once, for both outcomes | 2 |
+| **R13** | Sequence numbers have no gaps and never go back | 0 |
+| **R14** | Nothing leaves a cell before its commit is confirmed: no answer, no event, no delivery | 0 |
+| **R15** | Every key, transaction, account and transfer belongs to one bank | 0 |
+| **R16** | A copy refuses a command whose epoch is lower than the highest it has obeyed | 1 |
+
+**What "done" means at step 0:** the posting is on one disk. Losing that disk loses it. R6 ends that at step 1.
 
 ---
 
@@ -73,6 +78,20 @@ Every step keeps all of these. A change that breaks one needs an ADR, and a test
 A **cell** is a slice of customers with its own PostgreSQL, its own writer and its own hash chain. Customers are assigned to cells, not accounts, so a transfer between one customer's accounts never leaves the cell. There are 64 cells, about 780,000 customers each.
 
 **Why cells exist from launch.** Moving a cell between places is something this design has to do well anyway (§6.7). Splitting customers out of a shared database is a much harder job, and [`migration.md`](migration.md) shows what it takes. A bank that launches with 64 cells never has to do it.
+
+**An account number says where to go.** Every customer belongs to one of 4,096 **buckets**, and the bucket is part of each of their account numbers:
+
+```
+account number = bucket × 10^12 + a counter within the bucket
+217000000000123 → bucket 217 → cell 17
+```
+
+- The directory (§3.2) maps buckets to cells. That is 4,096 rows, where a row for each of 50 million customers would need about 31 GB of memory on every etcd member.
+- A cell that gets too big gives some of its buckets to another cell. The account numbers don't change.
+- A customer's bucket is chosen once, when the customer is created, and later accounts repeat it. How it is chosen isn't part of the format. Start with a hash of the bank and the customer. A bank that wants cells of its own can get its own range of buckets.
+- Buckets from 4,096 up belong to the cells themselves: cell 17's own accounts, such as clearing, are in bucket 4,096 + 17. They never move.
+- The largest number is below 2^53, so every JSON reader keeps it exact.
+- These are the ledger's internal numbers. A bank with its own account numbers keeps a table that translates them, in an ordinary database.
 
 A **location** is wherever a copy lives and can fail on its own. In steps 1 and 2 the locations are three zones of one provider. From step 3 on they are three providers. The takeover rules use only the word "location", so they don't change.
 
@@ -90,7 +109,7 @@ A **location** is wherever a copy lives and can fail on its own. In steps 1 and 
 ```mermaid
 flowchart LR
     Client["Channels and partner APIs"]:::ext --> GW["Gateways in A and B"]:::svc
-    GW --> DIR["Directory: customer to cell, cell to owner"]:::cp
+    GW --> DIR["Directory: bucket to cell, cell to owner"]:::cp
     subgraph A["Location A: serves"]
         WA["Writer, cell 17"]:::svc --> PA[("Primary, cell 17")]:::store
         GA["Agent"]:::cp --> PA
@@ -122,15 +141,17 @@ flowchart LR
 | **Agent** | Changes the role of one PostgreSQL copy when the owner says so (§6.4) | 1 |
 | **Lease store** | etcd. Decides who may own a cell. [worklease](https://github.com/aetomala/worklease) is the library on top | 1 |
 | **Repair job** | Rebuilds copies that a takeover left unfit (§6.8) | 1 |
-| **Directory** | etcd. Maps customers to cells and cells to owners. Gateways watch it | 2 |
-| **Gateway** | Checks identity and limits, finds the cell, forwards the request | 2 |
+| **Directory** | etcd. Maps buckets to cells and cells to owners. Gateways watch it | 2 |
+| **Gateway** | Checks identity and limits, finds the cell from the account number, forwards the request | 2 |
 | **Verifiers** | Recompute chains and totals on every copy (§8) | 2 |
+
+**The token says who, the account number says where.** A signed token (JWT) names the bank, the customer and the allowed request types. It isn't used for routing: it can't name the payee's cell, files and partner requests don't carry one for each customer, and it would be out of date after a bucket moves. The writer checks that the account belongs to the bank and the customer in the token, so a wrong number can reach a cell but not move money.
 
 Identity, keys and the edge in front of the gateways are named here as interfaces, not products. From step 3 none of them may depend on a single provider, or that provider comes back as a hidden single point of failure.
 
 ### 3.3 Data in a cell
 
-One PostgreSQL instance holds one cell. This is the schema of step 0. Later steps add tables and change none.
+One PostgreSQL instance holds one cell. This is the schema of step 0. Later steps mostly add tables. What they are known to change is in §15 and in [`migration.md` §4](migration.md#4-what-the-databases-need).
 
 ```sql
 -- One row. Only a new owner raises the epoch.
@@ -147,16 +168,24 @@ CREATE TABLE cell_owners (
   raised_at TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- The last numbers assigned: one row for the cell (tenant = ''), one per tenant.
+-- The last number assigned under each name: 'seq', 'outbox_seq', and
+-- 'tenant_seq/<bank>' for each bank in the cell.
 CREATE TABLE cell_counters (
-  tenant     TEXT   PRIMARY KEY,
-  last_seq   BIGINT NOT NULL,
-  outbox_seq BIGINT NOT NULL
+  name TEXT   PRIMARY KEY,
+  last BIGINT NOT NULL
+);
+
+-- The buckets this cell holds, and the last account number given out in each.
+CREATE TABLE cell_buckets (
+  bucket       INT    PRIMARY KEY CHECK (bucket >= 0),
+  last_account BIGINT NOT NULL DEFAULT 0
 );
 
 CREATE TABLE accounts (
   id                BIGINT  PRIMARY KEY,
+  bucket            INT     NOT NULL GENERATED ALWAYS AS ((id / 1000000000000)::int) STORED REFERENCES cell_buckets,
   tenant            TEXT    NOT NULL,
+  customer          TEXT,   -- NULL for the bank's own accounts
   class             TEXT    NOT NULL DEFAULT 'customer',
   currency          CHAR(3) NOT NULL,
   balance_minor     BIGINT  NOT NULL DEFAULT 0,
@@ -164,30 +193,50 @@ CREATE TABLE accounts (
   overdraft_allowed BOOLEAN NOT NULL DEFAULT false,
   status            TEXT    NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'frozen', 'closed')),
   CONSTRAINT account_class CHECK (class IN ('customer', 'clearing', 'settlement', 'sub_ledger')),
+  CONSTRAINT account_customer CHECK (class <> 'customer' OR customer IS NOT NULL),
   -- A clearing account is below zero while another cell owes this one (§7).
   CONSTRAINT balance_floor CHECK (balance_minor >= 0 OR overdraft_allowed OR class = 'clearing')
 );
 
--- A decline has a row too, with no txn_id.
+-- Append-only. Opening an account and each change to it, with who and why.
+CREATE TABLE account_changes (
+  account_id        BIGINT      NOT NULL REFERENCES accounts,
+  change_no         BIGINT      NOT NULL,
+  status            TEXT        NOT NULL,
+  overdraft_allowed BOOLEAN     NOT NULL,
+  epoch             BIGINT      NOT NULL,
+  changed_at        TIMESTAMPTZ NOT NULL,
+  actor TEXT NOT NULL, channel TEXT NOT NULL, request_id TEXT NOT NULL,
+  reason_code TEXT NOT NULL DEFAULT '',
+  PRIMARY KEY (account_id, change_no)
+);
+
+-- Kept for 30 days. A decline has a row too, with no txn_id.
 CREATE TABLE idempotency (
-  key          TEXT        PRIMARY KEY,
+  tenant       TEXT        NOT NULL,
+  key          UUID        NOT NULL,
   request_hash BYTEA       NOT NULL,
   txn_id       UUID,
   status_code  SMALLINT    NOT NULL,
   response     JSONB       NOT NULL,
-  created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
+  created_at   TIMESTAMPTZ NOT NULL DEFAULT now(),
+  PRIMARY KEY (tenant, key)
 );
 
+-- Append-only, and never moved out of the cell. It is the permanent record that
+-- a key was posted (§5.2). Its entries have consecutive numbers from first_seq.
 CREATE TABLE transactions (
   txn_id       UUID        PRIMARY KEY,
   tenant       TEXT        NOT NULL,
   kind         TEXT        NOT NULL,
   amount_minor BIGINT      NOT NULL CHECK (amount_minor > 0),
   currency     CHAR(3)     NOT NULL,
+  request_hash BYTEA       NOT NULL,
+  first_seq    BIGINT      NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
 
--- Append-only. The hash covers every field and the previous entry's hash.
+-- Append-only. hash covers every field and the previous entry's hash (§5.6).
 CREATE TABLE entries (
   seq           BIGINT      PRIMARY KEY,
   txn_id        UUID        NOT NULL REFERENCES transactions,
@@ -222,7 +271,12 @@ CREATE TABLE outbox (
 );
 ```
 
-`cell_counters` is separate from the outbox because the outbox is pruned and the numbers must never go back (R13). Grants forbid `UPDATE` and `DELETE` on `entries`, `transactions` and `cell_owners`.
+- `cell_counters` is separate from the outbox because the outbox is pruned and the numbers must never go back (R13).
+- `accounts.bucket` makes the database refuse an account that belongs to another cell (R1).
+- `UNIQUE (account_id, account_seq)` is a second line of defense. If two writers ever got past the fence, their numbers would collide here. Don't drop it for speed.
+- Every event has a `txn_id`. An event without a transaction builds one, UUIDv5 of the cell, the bank and its cause.
+- An entry always moves money. A marker, such as the end of a statement period, isn't an entry.
+- Grants forbid `UPDATE` and `DELETE` on `entries`, `transactions`, `account_changes` and `cell_owners`.
 
 ---
 
@@ -240,21 +294,22 @@ Takeover comes before many cells because it is the riskiest part, and one cell i
 
 ### Step 0: one cell
 
-**Build:** the API, the batch loop, the schema of §3.3, the hash chain and outbox rows. The fence check is in every batch already, with the epoch fixed at 1. No lease, no copies.
+**Build:** the API, the batch loop, the schema of §3.3, the hash chain and outbox rows. Every writer raises the epoch when it starts (§5.4). No lease, no copies and no relay, so outbox rows wait to be published.
 
 **Done when**
 
 - [x] An old epoch can't write: [P-2](../../probes/p2-fence/RESULT.md).
-- [x] A batch is cheap enough: [P-3](../../probes/p3-batch-cost/RESULT.md).
+- [x] A batch is cheap enough, on a test schema: [P-3](../../probes/p3-batch-cost/RESULT.md).
+- [ ] The same on the schema of §3.3, starting from empty tables.
 - [x] An unknown commit can be resolved: [P-5](../../probes/p5-unknown-commit/RESULT.md).
-- [ ] The writer does the same in its own code, not only in a probe.
-- [ ] A process killed at any moment loses nothing confirmed, doubles nothing and leaves no gap. Every retry gets its first answer.
+- [ ] The writer does all of this in its own code, not only in a probe.
+- [ ] Under load, with the writer killed, PostgreSQL restarted, or an old writer left running next to a new one: every key has one answer that matches the tables, no number is missing, and no valid payment gets a stored refusal.
 
 ### Step 1: takeover
 
 **Build:** the agent, `cellowner` against real PostgreSQL and etcd, the repair job, planned handoff.
 
-**Needs:** worklease v1.1.0, which isn't released yet, and a disk for etcd that flushes in under 4 ms (§6.2).
+**Needs:** worklease v1.1.0 and a disk for etcd that flushes in under 4 ms (§6.2).
 
 **Still missing in `cellowner`:** the pause close to the end of the lease (§6.2). Today it serves until the lease ends.
 
@@ -266,7 +321,7 @@ Takeover comes before many cells because it is the riskiest part, and one cell i
 
 **Done when**
 
-- A transfer delivered twice never pays twice, and two payers with the same key both get a correct answer (P-6).
+- A transfer delivered twice never pays twice (P-6).
 - All three checks of §8 run for 14 days with nothing unexplained.
 - Losing a zone with 32 cells in it stays within the target.
 
@@ -307,44 +362,79 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 |---|---|
 | `201` | Posted. A retry with the same key gets the same body with `200` |
 | `202` | Accepted: the payer is debited, and the payee's cell will answer (§7). From step 2 |
-| `422` | Declined, or the key was used before with a different request. Final for this key |
+| `422` | Declined, or the key was used before with a different request. Final for this key, for 30 days |
 | `421` | This writer doesn't own the account. The gateway refreshes its map and retries |
 | `503` | Try again with the **same** key. The outcome may be unknown |
 
 `GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
 
+**Who is asking.** The bank and the customer come from the verified token, never from the body. The writer refuses a transfer if the payer's account isn't theirs, or if either account belongs to another bank (R15).
+
+**Accounts** are batch items too, with a key like any other request. An item opens an account in a given bucket, or changes its status or its overdraft. Each writes a row to `account_changes`. A closed account has a balance of zero, and a frozen or closed one takes no postings.
+
+**Where the first money comes from:** a settlement account of the bank with `overdraft_allowed`. Its balance below zero is what the bank has put in.
+
 ### 5.2 One key, one result
 
-`txn_id` is UUIDv5 of the key, `uuid.NewSHA1(uuid.NameSpaceOID, key)`. The request hash is stored with the key.
+**The key** is a UUID that the client makes. The bank and the key together find the stored answer, so two banks can send the same key.
+
+**The transaction's ID** comes from the bank, the payer's account and the key:
+
+```go
+// The account in decimal, the key in lower case with hyphens. The last two
+// parts have a fixed form, so no two inputs give the same string.
+txnID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(tenant+"/"+payer+"/"+key))
+```
+
+For a request that moves no money, the account it is about takes the payer's place.
+
+**The request hash** covers the parsed fields, not the bytes that arrived, so fields in another order don't look like another request. It is SHA-256 over the request type, `from_account`, `to_account`, `amount_minor` and `currency`, encoded as in §5.6.
 
 | What happened before the retry | What the retry gets |
 |---|---|
 | The request never arrived | It runs once |
 | It committed, but the answer was lost | The stored answer |
-| It is in a batch right now | It waits for that batch |
+| It is in a batch right now, or earlier in the same batch | It waits for that result and gets the same answer |
 | The writer died with it | Nothing was committed, so it runs once on the new owner |
-| The commit's outcome is unknown | The stored answer if it committed, or it runs once |
+| The commit's outcome is unknown | `503` until the writer knows (§5.5). Then the stored answer if it committed, or it runs once |
 | It was declined | The same decline |
 | The key came with another request | `422`, and nothing posts |
 
-There is no "in progress" state to get stuck in, because the key and the money commit together (R4). Key rows are kept for 30 days. After that, the writer still finds the transaction by its `txn_id` and rebuilds the answer.
+There is no "in progress" state to get stuck in, because the key and the money commit together (R4).
+
+**A key is good for 30 days.** After that a client must not send it again. If one does:
+
+| The first request was | The late retry gets |
+|---|---|
+| Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422` |
+| Declined | A new decision. The decline is gone, so the payment can go through |
 
 ### 5.3 The batch
 
 The writer gathers up to 50 items or 5 ms, whichever comes first, and commits them as one transaction:
 
 1. Read the fence and compare the epoch.
-2. Read every key and every account at once.
+2. Read every key, and every account. For a key without a row, look for its `txn_id` in `transactions`.
 3. Decide each item in memory, in order. A decline writes only its key row.
 4. Assign `seq`, `account_seq`, `outbox_seq` and `tenant_seq`, and compute the hash chain. Only items that post get numbers.
-5. Write each table with one array insert, then the counters.
-6. Commit, and wait for one confirming copy.
+5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet, and check that every row was written.
+6. Commit, and wait for one confirming copy (from step 1).
 
-Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance.
+Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance. The isolation level is `READ COMMITTED`, which is enough because only one writer passes the fence. The writer keeps the counters and the chain head in memory. It reads them once after it has raised the fence, and again after §5.5.
 
-If the database refuses a batch, the writer runs its items again one by one, so one bad item can't fail the others. A refusal by a constraint is stored under the item's key. A timeout or a full disk never is, because it says nothing about the item.
+**When the database refuses a batch,** the error says what to do:
 
-**Measured** ([P-3](../../probes/p3-batch-cost/RESULT.md), one machine, nearly empty tables): 2,430 postings/s at p99, and a posting p99 of 17.5 ms at 235/s, the busiest cell expected. Plan with ~1,000/s until this has run with real history and a real network.
+| Error | What the writer does |
+|---|---|
+| `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
+| Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
+| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits |
+
+**Limits.** A request waits at most 1 s for its batch. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
+
+**Pruning** is a batch item as well (R2): up to 1,000 old key rows at a time, when the queue is short.
+
+**Measured** ([P-3](../../probes/p3-batch-cost/RESULT.md), one machine, a test schema, nearly empty tables): 2,430 postings/s at p99, and a posting p99 of 17.5 ms at 235/s, the busiest cell expected. On an earlier version of the schema in §3.3, a reviewer got only 540/s at p99 while the tables were still filling, and 2,000–3,900/s after that. Plan with ~1,000/s until this has run with real history and a real network.
 
 ### 5.4 The fence
 
@@ -356,17 +446,32 @@ FROM cell_fence WHERE cell_id = $1 FOR SHARE;
 
 `FOR SHARE` conflicts with the new owner's `UPDATE`. So an old batch commits before the raise, where the new owner finds it, or it reads the new epoch and stops. In [P-2](../../probes/p2-fence/RESULT.md) no old batch landed after the raise in 3,000 takeovers. Without `FOR SHARE`, 2,078 did.
 
+**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch:
+
+```sql
+-- Step 0, one transaction. From step 1 the epoch comes from the lease (§6.3).
+UPDATE cell_fence SET epoch = epoch + 1 WHERE cell_id = $1 RETURNING epoch;
+INSERT INTO cell_owners (epoch, location) VALUES ($2, $3);  -- $2: the epoch just returned
+```
+
+Two old writers can't take turns: a writer that finds a higher epoch exits, and only a start raises it. Step 1 begins with generation 1 (§6.3), so its epochs are higher than any that step 0 used.
+
 The fence lives in each copy, so it stops old **writers**, not old **primaries**. §6 deals with those.
 
 ### 5.5 When a commit returns an error
 
 The `COMMIT` has a 1 s limit of its own and is never cancelled by a shutdown. If it returns an error, the batch may still be committed (R11). The writer answers `503` for every item in it, stops taking work, and finds out:
 
-1. Read the primary's WAL position, and wait up to 5 s until a confirming copy has flushed past it. If none does, give the lease back.
+1. *From step 1:* read the primary's WAL position, and wait up to 5 s until a confirming copy has flushed past it. If none does, give the lease back.
 2. Ask `pg_xact_status` for the batch's transaction. `in progress` can be a commit that is still waiting for its copy, so ask again for up to 1 s.
 3. Still `in progress`: the `COMMIT` never arrived, and the session is an orphan that holds locks. End it, checking the transaction ID in the same statement, and ask again.
-4. If the answer is `committed`, repeat step 1. A late `COMMIT` can be newer than the first position.
-5. Read the counters and the chain head again, and carry on.
+4. *From step 1:* if the answer is `committed`, repeat step 1. A late `COMMIT` can be newer than the first position.
+5. **The tables decide.** Look for the key row of the batch's first new key. Every new key gets a row, posted or declined. If the row is there, the batch committed. If not, it didn't.
+6. Read the counters and the chain head again, and carry on.
+
+**Why not trust `pg_xact_status` alone.** After PostgreSQL restarts, it can fail with "transaction ID is in the future", or answer for another transaction that got the same ID. After that error, this batch's session is gone, so go to step 5. In every other case step 5 decides too, whatever the answer was.
+
+**If the connection fails during this,** connect again and start over. The steps change nothing except ending the orphan, so repeating them is safe. After 10 s without an answer the writer exits. The next start raises the epoch, and that waits for the orphan's lock or for its end.
 
 In [P-5](../../probes/p5-unknown-commit/RESULT.md) this gave the right answer for all 207 unknown commits, and 116 of them had committed.
 
@@ -376,11 +481,31 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) this gave the right answer fo
 |---|---|---|
 | `statement_timeout` | 500 ms | A batch never waits long for a lock. It doesn't cut a commit short |
 | `idle_in_transaction_session_timeout` | 2 s | Ends most orphans before step 3 has to |
+| Connection settings | One set for each connection, with one address and `sslmode=verify-full` | With a shared one, the next row would stop the pool from ever connecting again |
+| `enable_seqscan` | `off` | A new cell has no statistics yet, so PostgreSQL reads whole tables. In one test a batch's statements took 17–19 ms, and 3–4 ms with this |
 | Second dial | Refused | By default the Go driver sends a cancel request when a `COMMIT` times out. That ends the wait for the copy and shows a row that no other copy has (seen in P-5) |
 
 ### 5.6 Money
 
 Amounts are integers in the currency's minor unit, never floats. The number of decimals comes from the currency (JPY 0, USD 2, BHD 3). Adding two currencies is an error. Splitting an amount gives parts that add up exactly (`ledger.Allocate`).
+
+**The hash chain.** Each entry's `hash` is SHA-256 over these fields, in this order. The format can't change once the first hash is archived.
+
+| # | Fields | Encoding |
+|---|---|---|
+| 1 | `prev_hash` | 32 bytes. The first entry of a cell uses 32 zero bytes |
+| 2 | `cell_id` | Text |
+| 3 | `seq`, `account_seq` | Integer |
+| 4 | `txn_id`, then `account_id` | Text: the UUID in lower case with hyphens, the account in decimal |
+| 5 | `amount_minor` | Integer |
+| 6 | `currency` | Text |
+| 7 | `balance_after` | Integer |
+| 8 | `kind`, `reverses` | Text. No reversal is an empty text |
+| 9 | `posted_at` | Integer: microseconds since 1970, UTC |
+| 10 | `epoch` | Integer |
+| 11 | `actor`, `channel`, `request_id`, `reason_code`, `policy_version` | Text |
+
+An **integer** is 8 bytes, big-endian, two's complement. A **text** is its length in bytes as an integer, then its UTF-8 bytes. `ledger.Entry` in the code has no `balance_after` yet, so its hash doesn't match this table.
 
 ---
 
@@ -626,7 +751,7 @@ CREATE TABLE transfer_reversals (
 );
 ```
 
-- **Two payers can send the same key.** Their transfers then have the same ID. So the payee's cell also compares the source, payee, amount and currency. If they differ, it answers `REJECTED`, which refunds that payer, and pages.
+- **Two payers never share a transfer ID,** because it contains the bank and the payer (§5.2). So an ID that the payee's cell already knows is always a repeat.
 - **Every state change needs the old state:** `UPDATE transfers SET state = 'REVERSED' WHERE txn_id = $1 AND state = 'SENT'`. The reversal posts only if one row changed.
 - **The relay reads the `transfers` table, not the event stream,** so a broken topic can't delay money. A cell that is down delays only its own transfers.
 - **Every reversal starts in the payer's cell** and claims a row in `transfer_reversals`, whoever asked for it.
@@ -725,8 +850,9 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | `batch_commit_seconds` | p99 > 20 ms | p99 > 100 ms for 5 min | 0 |
 | `posting_seconds` (arrival to commit) | p99 > 50 ms | p99 > 200 ms for 5 min | 0 |
 | `commit_unknown_total` | ≥ 1 | > 3 in 10 min | 0 |
+| `batch_refused_total` (a constraint other than `balance_floor`) | — | ≥ 1 | 0 |
 | `idempotent_replay_total` | 10x normal | — | 0 |
-| `outbox_unpublished_age_seconds` | > 30 s | > 120 s | 0 |
+| `outbox_unpublished_age_seconds` | > 30 s | > 120 s | 2 |
 | `commit_wait_seconds` (for a copy) | p99 > 10 ms | p99 > 500 ms for 1 min | 1 |
 | `confirming_copies` (streaming and less than 10 s behind) | < 2 | 0 | 1 |
 | `cell_promotable_copies` | < 2 for 5 min | < 2 for 2 h | 1 |
@@ -744,7 +870,6 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | `candidate_waiting` (a healthy candidate exists) | < 1 for 5 min | — | 1 |
 | `directory_healthy` | — | 0 | 2 |
 | `transfer_pending_age_seconds` | p99 > 5 s | any > 5 min | 2 |
-| `transfer_key_reused_total` (§7) | — | ≥ 1 | 2 |
 | `clearing_imbalance_minor` | — | Not what is in flight, 15 min after the cutoff | 2 |
 | `control_total_breaks_total` | — | ≥ 1 unexplained | 2 |
 | `chain_mismatch_total` | — | ≥ 1 | 2 |
@@ -762,6 +887,7 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 |---|---|---|---|---|
 | One home cell per account | A database that spans providers | ~85% of transfers stay in one cell, so most commits need one short wait | Clearing accounts, and a pause of ~20 s when a home is lost | More than ~30% of transfers cross cells and must confirm on both sides at once |
 | One writer with batches | Row locks taken in account order | A gap-free sequence and a hash chain serialize commits anyway | The writer decides in memory, so a refused batch runs again item by item | A cell needs more than ~1,000 postings/s |
+| A bucket in the account number | A list of all customers in etcd, or the cell in a token | 4,096 rows to watch, and it also finds the payee | Customers move in whole buckets | A single customer has to move alone |
 | 64 cells from launch | One database, split later | Splitting is the hard migration | Clearing before launch, and 64 PostgreSQL instances to run | The bank is certain to stay small |
 | The lease holder promotes | A failover tool with its own election | Two referees can disagree | We write and test the agent ourselves | A tool can be driven by our lease and fetch missing WAL first |
 | Two serving locations and one that only holds data | Three that serve | The same shape in every step, and etcd's leader has a quiet home | C's servers mostly wait | A third provider is wanted for traffic |
@@ -776,10 +902,39 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 
 | Item | Needed by |
 |---|---|
-| Moving old history out of a cell, and finding it by `txn_id` | Step 2 |
+| Moving old entries out of a cell. `transactions` stays (§5.2) | Step 2 |
 | Moving copies and etcd members from zones to providers: rehearse §4, step 3 | Step 3 |
 | The edge, identity and keys without a single provider | Step 3 |
 | The generation and the directory's restore, as written runbooks | Step 2 |
+
+**Known problems, to fix before their step**
+
+An independent review found these. Don't build a later step from the text above until its rows here are gone.
+
+| Step | Where | Problem | Direction |
+|---|---|---|---|
+| 1 | §6.4, §6.5 | `Detach` can return while the copy still confirms the old primary, and a confirmed posting is lost | It returns only when the copy's WAL receiver is gone. PostgreSQL's own terminate function refuses to end it: use a signal from the operating system, or restart the copy |
+| 1 | §6.5 | If the new owner is lost just after C follows it, the old primary finds nobody to confirm, and the cell stays closed | The old primary first catches up from a copy that is ahead of it. C follows the new owner only after the fence and the verification |
+| 1 | §6.5, §8, §9 | A reader on a copy can hold its promotion back for 30 s | `max_standby_streaming_delay` of 1 s or less on every copy |
+| 1 | §6.4, §6.8 | The agent and the repair job aren't specified: rewind, rebuild and start, a lost or empty agent file, a cell without an owner, the PostgreSQL settings they need | Specify them. A rebuilt agent starts from the current epoch, not from 0 |
+| 1 | §6.5 | `Admit` isn't used, and a copy that leaves the set keeps its connection, which delays a clean stop | Send `Admit` before a promotion. End the connection too |
+| 1 | §6.5 | A change to the list of confirming copies isn't in force when the reload returns | Never leave the list empty, and check what PostgreSQL reports |
+| 1 | §6.6 | No limit covers a whole takeover, so 30 s isn't enforced | One deadline from the moment the lease is acquired |
+| 1 | §12, §13 | A closed cell is reported by the processes that are down. Nothing watches free disk space | A prober outside the cell. Missing data pages |
+| 1 | §11 | A transfer writes 27–42 KB of WAL in quiet hours, not 3 KB, and stores ~1.4 KB | Compression and longer checkpoints: 6 KB with both, measured on one machine |
+| 1 | §3.2, §6.3 | The directory is needed at step 1, for the owner, the home and the freeze flag. After a restore, a freeze is forgotten and an old checkpoint is trusted | Bring it in at step 1. After a restore, start frozen and ask every copy |
+| 2 | §6.2 | With 320 leases, nearly every lease was lost at 3 ms per flush with nothing broken | The lease store holds only the 64 writer leases. Consumers get their own, verifiers need none. Page at 2 ms |
+| 2 | §5.1, §7, §10 | A caller can't learn what became of a `202`, and no events say so | `GET /v1/transfers/{key}`, and an event for each final state |
+| 2 | §7 | The relay can deliver a transfer that isn't confirmed yet, against R14 | The writer hands over each transfer after its commit is confirmed |
+| 2 | §7, §8 | Transfers and clearing accounts don't carry the bank or the currency, against R15 | One clearing account for each other cell, bank and currency. Totals the same way |
+| 2 | §7 | Reversing a transfer that was already credited isn't defined | A new transfer back, debited at the payee first |
+| 2 | §10 | After an outbox row is pruned, its event can't be found again | Keep a small index row for 90 days, then in the archive |
+| 2 | §6.7, §6.8, §11 | Cells don't go home after a failover, and one spare server can't rebuild 64 cells | A handoff once the home copy is fit. Size the spares |
+| 2 | §3.3, §8, §15 | When old entries leave, daily totals and `UNIQUE (account_id, account_seq)` no longer cover them | An opening balance for each account. Partitions can be added then: attaching 1 million rows took under 0.1 s |
+| 2 | §3.3 | `account_changes` isn't in a hash chain | Decide with the reconciliation checks |
+| 2 | §3.1 | Moving a bucket to another cell isn't designed | It isn't needed for launch. The number format is, and it is fixed |
+| 3 | §4 | The local replica has no rules, so "nothing in the takeover changes" is wrong | Say who promotes it and how it catches up. It never confirms |
+| Migration | [`migration.md`](migration.md) | See its §13 | |
 
 **To measure**
 
@@ -794,7 +949,7 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 | The 1.5 s or more between the longest renewal gap and the writer's pause | One machine, before worklease's fix | P-1 |
 | Leases with ~320 holders and the real disks | One machine: 64 holders, and 320 in 8 runs | P-1 |
 
-**Starting values to tune:** 50 items or 5 ms per batch; 10 s lease, 2 s renewal, a pause with 2 s left; 500 ms per etcd request; 5 s per takeover step; 10 s before a lagging copy leaves the set; 100 ms and 750 ms polls.
+**Starting values to tune:** 50 items or 5 ms per batch; 1 s and 2,000 requests in the queue; 1,000 rows per pruning item; 10 s lease, 2 s renewal, a pause with 2 s left; 500 ms per etcd request; 5 s per takeover step; 10 s before a lagging copy leaves the set; 100 ms and 750 ms polls.
 
 ---
 

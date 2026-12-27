@@ -1,6 +1,6 @@
 # Migration design
 
-**Status:** draft for review. **Date:** 2026-12-26.
+**Status:** draft, with known problems (§13). **Date:** 2026-12-27.
 
 How a bank that already runs a ledger moves to the one in [`ledger.md`](ledger.md), a cell at a time, with a way back at every step.
 
@@ -17,7 +17,9 @@ A bank that starts on the new ledger doesn't need this document.
 - One primary on PostgreSQL or something compatible, such as Aurora PostgreSQL.
 - Double-entry rows, and a `transactions` row that holds each request's key and hash. If the keys are kept in another store, they have to be written to that row first.
 - Its change log can be read in commit order (CDC).
-- `txn_id` comes from the key by the same formula as [here](ledger.md#52-one-key-one-result). If not, both sides must first agree on one. Otherwise a retry looks new after a move, and pays twice.
+- Each row also names the bank and the payer's account. The program that applies CDC computes the cell's `txn_id` from the bank, the payer and the key, by the [formula in `ledger.md`](ledger.md#52-one-key-one-result). Legacy keeps its own IDs. Without this, a retry after a move would look new and pay twice.
+- Keys are UUIDs. If legacy accepts other text as a key, both sides turn it into a UUIDv5 the same way.
+- Its account numbers are translated once, by a table, into numbers that [carry a bucket](ledger.md#31-cells-and-locations).
 
 **About the new ledger**
 
@@ -57,7 +59,7 @@ flowchart TB
 
 **"Unexplained" has a strict meaning.** A program sorts every difference into a named class: `version_behind` (the shadow hadn't caught up), a transfer still in flight, or a reversal not mirrored yet. Anything else blocks the gate. A person can add a class only with a written cause and two signatures. For money the gate is zero, not a small percentage.
 
-**Why a snapshot *position* matters.** Record the log position, take the snapshot as of that position, and stream from it. Applying a change twice does nothing, because changes are applied by `txn_id`. Any other order leaves a gap or counts something twice.
+**Why a snapshot *position* matters.** Record the log position, take the snapshot as of that position, and stream from it. Applying a change twice does nothing, because changes are applied by the cell's `txn_id`. Any other order leaves a gap or counts something twice.
 
 ---
 
@@ -268,6 +270,14 @@ A rollback depends on this, so its lag pages.
 | Item | How to close it |
 |---|---|
 | The job killed and frozen after every step, in both directions | A probe with two databases and a small legacy. This comes first |
+| **Known problems.** The next seven rows come from an independent review | Fix them before any migration work |
+| §5 step 2 raises the fence without the exclusive lock, so a transfer can slip past the check for transfers in flight | Raise it under the lock |
+| `inbound_transfers` doesn't move with the customer, so a transfer from a third cell can be credited on both sides | CDC and reverse sync carry it. The relay looks up the payee's cell again |
+| "Open" and "close" can share a batch with a payment | They are always alone in their batch, because the batch read the mode at its start |
+| The cell doesn't record how far it has applied CDC | Each batch saves the position and the last marker's version |
+| Only 31 days of keys are copied | Copy every posted key's ID and request hash |
+| Balances without all entries fail the daily total | Book opening balances against `legacy-suspense` |
+| Reverse sync has to step over entries it doesn't mirror, transfers in flight have to pass the fence, and slot sync needs `hot_standby_feedback`, `primary_slot_name` and a `dbname` | Say so in §5 and §9 |
 | One key through a move, a decline, a rollback, a retry and a second move | The same setup |
 | Steps 4 to 6 inside 5 s | Adding up 2 million balances took 0.14 s on one machine. Try it with a real cell |
 | The size of the first copy: ~12 TB for the bank, ~5.5 h at 5 Gbps | Rung 1 |
