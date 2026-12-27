@@ -1,6 +1,6 @@
 # ADR-0002: Build in steps, with cells from launch
 
-**Status:** Proposed
+**Status:** Accepted, 2026-12-26
 **Date:** 2026-12-26
 
 ## Context
