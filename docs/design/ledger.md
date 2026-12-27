@@ -254,7 +254,9 @@ Takeover comes before many cells because it is the riskiest part, and one cell i
 
 **Build:** the agent, `cellowner` against real PostgreSQL and etcd, the repair job, planned handoff.
 
-**Needs:** worklease v1.1.0, which isn't released yet (§6.2).
+**Needs:** worklease v1.1.0, which isn't released yet, and a disk for etcd that flushes in under 4 ms (§6.2).
+
+**Still missing in `cellowner`:** the pause close to the end of the lease (§6.2). Today it serves until the lease ends.
 
 **Done when** a location that stops, freezes, slows down or loses its network costs one pause within the target and no confirmed posting. That is probes P-7, P-8, P-1, P-4 and P-9.
 
@@ -398,7 +400,7 @@ None of these covers another. The lease only says when a new owner may start.
 
 ### 6.2 The lease
 
-One lease per cell: 10 s, renewed every 3 s. The writer stops taking work when less than 2 s are left. With the lease goes a **checkpoint**, saved every second:
+One lease per cell: 10 s, renewed every 2 s. With the lease goes a **checkpoint**, saved every second:
 
 | Field | Meaning |
 |---|---|
@@ -407,7 +409,9 @@ One lease per cell: 10 s, renewed every 3 s. The writer stops taking work when l
 | `epoch` | The last epoch that may have served |
 | `ackers` | The copies whose confirmation that owner may have relied on (R8) |
 
-A checkpoint that returned an error may or may not have been saved, so nothing may depend on it.
+A checkpoint that returned an error may or may not have been saved, so nothing may depend on it. It can still take effect later, but only until the next write for the same cell. R8 already allows for that.
+
+**Close to the end of the lease.** With less than 2 s left, the writer starts no new batch and answers `503`. That leaves time for a `COMMIT` in flight, which has a 1 s limit. If a renewal arrives before the lease ends, the writer carries on. If none does, it stops for good. This only keeps a dying owner tidy: the fence protects the money (R5). So a late renewal costs a short pause, not a takeover.
 
 **What the lease store has to guarantee.** A confirmed checkpoint is never replaced by an older one. If it were, the next owner could skip a copy that holds the last confirmed postings.
 
@@ -421,7 +425,32 @@ A checkpoint that returned an error may or may not have been saved, so nothing m
 
 **These settings need worklease v1.1.0.** On earlier versions of its etcd backend, the request limit itself can end healthy leases, and a late checkpoint can replace a newer one.
 
-With them, worklease reports no lost lease in 20 runs with a member killed, hung or cut off, and at most 7 s between two renewals. The writer steps down after 8 s, so only 1 s is left. Measure that on the real cluster before fixing these values.
+With them, worklease reports no lost lease in 20 runs with a member killed, hung or cut off.
+
+**The margin.** The writer pauses 8 s after its last successful renewal, so the longest gap between two renewals has to stay below that. Longest gaps with one of three members hung, on one machine. The first row also has members killed and cut off:
+
+| Renewed every | Time per flush | Longest gap | Measured by |
+|---|---|---|---|
+| 3 s | Fast | 7.7 s | worklease, with its fix |
+| 3 s | 0.2 ms | 5.0–7.0 s in 6 runs | Us, before the fix |
+| 3 s | 4 ms | 6.4–8.5 s in 6 runs | Us, before the fix |
+| **2 s** | 0.2 ms | 4.5–6.1 s in 6 runs | Us, before the fix |
+| **2 s** | 4 ms | 5.0–6.5 s in 6 runs | Us, before the fix |
+
+None of our 24 runs lost a lease, but at 3 s the writer would have paused in one of them. Renewing every 2 s leaves at least 1.5 s. It costs 64 cells about 11 more writes a second, on top of 85.
+
+**etcd needs fast storage: under 4 ms per flush.** It flushes every write to disk before it confirms it.
+
+| Time per flush | Leases lost, of 64 |
+|---|---|
+| 0.1–0.3 ms | None |
+| 4 ms | One, in one of worklease's 8 tests at a 3 s renewal. None in 9 of ours at 2 s, with a member hung or killed |
+| 10 ms | 18–20 in each of 4 runs with a hung member, at a 2 s renewal. Before the fix, which may account for some |
+| ~20 ms | Most, with no member failing (worklease) |
+
+So etcd gets a disk of its own, never one it shares with PostgreSQL, and `etcd_disk_wal_fsync_duration_seconds` watches it. Measure the chosen disk before anything else. A 60 s lease survived slow disks, but it isn't a way out here: losing a location would then stop writes for over a minute, and the target is 30 s.
+
+**More leases than 64.** In step 2 each cell also gets a verifier in three locations and a consumer, so about 320 leases share this etcd. With 320 on a fast disk and a hung member, one lease was lost in one of 4 runs while 320 candidates each polled 10 times a second. With one poll a second, none was lost in 4 runs, and the longest gap was 7.1 s. Everything shared two CPU cores, so this shows a risk, not a limit. Only a cell's own candidates should poll fast, and P-1 has to run with 320 leases.
 
 **Keep etcd's leader in C.** A new leader starts every lease again at its full 10 s. With the leader in C, losing A or B causes no election. etcd doesn't move the leader back by itself, so `etcd_leader_outside_c` warns and an operator moves it.
 
@@ -710,6 +739,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | `lease_renewal_gap_seconds` | > 5 s | > 7 s | 1 |
 | `checkpoint_failures_total` | > 0 for 1 min | — | 1 |
 | `lease_store_healthy` | — | 0 | 1 |
+| `etcd_disk_wal_fsync_duration_seconds` (etcd's own, each member) | p99 > 2 ms for 5 min | p99 > 4 ms for 5 min | 1 |
 | `etcd_leader_outside_c` | 1 for 5 min | — | 1 |
 | `candidate_waiting` (a healthy candidate exists) | < 1 for 5 min | — | 1 |
 | `directory_healthy` | — | 0 | 2 |
@@ -761,9 +791,10 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 | A whole takeover, 100 times | ~14–24 s, estimated | P-4 |
 | A `CHECKPOINT` and a clean stop under load | Under 5 s, assumed | P-9 |
 | A transfer delivered twice | The SQL only | P-6 |
-| The 1 s between the longest renewal gap and the step-down | One machine | P-1 |
+| The 1.5 s or more between the longest renewal gap and the writer's pause | One machine, before worklease's fix | P-1 |
+| Leases with ~320 holders and the real disks | One machine: 64 holders, and 320 in 8 runs | P-1 |
 
-**Starting values to tune:** 50 items or 5 ms per batch; 10 s lease, 3 s renewal, 2 s step-down; 500 ms per etcd request; 5 s per takeover step; 10 s before a lagging copy leaves the set; 100 ms and 750 ms polls.
+**Starting values to tune:** 50 items or 5 ms per batch; 10 s lease, 2 s renewal, a pause with 2 s left; 500 ms per etcd request; 5 s per takeover step; 10 s before a lagging copy leaves the set; 100 ms and 750 ms polls.
 
 ---
 

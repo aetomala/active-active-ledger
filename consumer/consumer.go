@@ -182,7 +182,7 @@ type Config struct {
 	Handler       Handler
 	Recorder      Recorder
 	Every         time.Duration // checkpoint interval: 1 s for notifications, 5 s otherwise
-	Renew         time.Duration // 3 s against a 10 s TTL, as the cell writer
+	Renew         time.Duration // 3 s against a 10 s TTL; the cell writer needs more margin and uses 2 s
 	HomePoll      time.Duration // 1 s at home
 	RemotePoll    time.Duration // 3 s elsewhere
 	HandBackAfter time.Duration // 5 min held outside home, then hand back
