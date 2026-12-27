@@ -23,7 +23,10 @@ import (
 )
 
 const (
-	renewEvery = 3 * time.Second // lease TTL is 10 s (worklease.Config); the default would be TTL/2
+	// The lease TTL is 10 s (worklease.Config). Every 3 s left too little time
+	// between the longest renewal gap with a hung etcd member and the writer's
+	// pause with 2 s left: docs/design/ledger.md §6.2.
+	renewEvery = 2 * time.Second
 	// Candidates in the cell's home provider poll faster, so after a release
 	// (a node failure, a deploy) the home candidate wins about 14 times in 15:
 	// with random phases, the remote candidate's next poll comes first with
