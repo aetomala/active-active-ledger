@@ -2,7 +2,7 @@
 
 A prototype of a ledger that takes writes in more than one cloud provider, while each account still has exactly one writer. It exists to answer questions the design can't answer on paper. It isn't production code.
 
-The design is kept separately. Section references such as §4.4 in the code point to **design v1.25**.
+The design is in [`docs/design/`](docs/design/ledger.md). Section references such as §4.4 in the code point to an earlier version, v1.26. [`ledger.md` §16](docs/design/ledger.md#16-where-the-earlier-sections-went) maps them.
 
 ## What's here
 
@@ -13,6 +13,7 @@ The design is kept separately. Section references such as §4.4 in the code poin
 | `ledger/` | Money in minor units, entries and the hash chain (§5.3, §5.4) |
 | `model/` | An exhaustive check of the flip and rollback version rules (§6.1 rule 7, §13.4). `python3 model/flip.py 9` |
 | `probes/` | One folder per question, with how it was measured and the result |
+| `docs/design/` | The design: the ledger, and the migration from an existing one |
 | `docs/adr/` | Decisions made while prototyping |
 
 `cellowner` and `consumer` run against interfaces. Their tests use fakes and [worklease](https://github.com/aetomala/worklease)'s in-memory backend, so nothing here has touched PostgreSQL, etcd or Kafka yet.
@@ -31,9 +32,6 @@ Work happens on branches from `dev` and merges into `dev`. `main` holds only wha
 
 ## Build order
 
-1. One cell: a writer that commits fenced batches to one PostgreSQL.
-2. Takeover: three PostgreSQL and three etcd nodes, with one provider removed.
-3. Cross-cell transfers through clearing accounts.
-4. The outbox and one consumer.
+The five steps are in [`ledger.md` §4](docs/design/ledger.md#4-the-steps). Step 0, one cell on one PostgreSQL, is next.
 
-Out of scope: fraud, card stand-in, statements and the migration from a single primary.
+Out of scope for now: fraud, card stand-in, statements and the migration.
