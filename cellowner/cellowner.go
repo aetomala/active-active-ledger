@@ -193,8 +193,9 @@ type Promoter interface {
 	// creating the physical slots they name), and returns the set. Run records it
 	// before anything is served.
 	CountAckers(ctx context.Context, epoch uint64) (ackers []string, err error)
-	// Ackers keeps the set current while the cell serves. It returns at once,
-	// with a set that covers what PostgreSQL is using:
+	// Ackers keeps the set current while the cell serves. It returns at once, or
+	// at the latest when its context ends (Run gives it 1 s), with a set that
+	// covers what PostgreSQL is using:
 	//   - a copy leaves when its flushed position hasn't passed where our log was
 	//     10 s ago, whether its network or its disk is the reason. First
 	//     PostgreSQL stops counting its acks, then the copies that remain flush
@@ -682,7 +683,11 @@ func (o *Owner) Run(ctx context.Context) error {
 				return errors.Join(context.Cause(renewCtx), ErrDrainTimeout)
 			}
 		case <-t.C:
-			o.ackers = o.prom.Ackers(renewCtx, epoch, recorded)
+			// Bounded like a takeover step: while a stalled disk held this call,
+			// nobody would hear that Serve had failed, and the lease would stay held.
+			actx, cancel := context.WithTimeout(renewCtx, o.every)
+			o.ackers = o.prom.Ackers(actx, epoch, recorded)
+			cancel()
 			h := o.position()
 			if err := o.lease.Checkpoint(renewCtx, tok, mustJSON(h)); err != nil {
 				recorded = nil // it may or may not have been saved, so no copy may join on it
