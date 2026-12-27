@@ -473,7 +473,7 @@ The `COMMIT` has a 1 s limit of its own and is never cancelled by a shutdown. If
 
 **If the connection fails during this,** connect again and start over. The steps change nothing except ending the orphan, so repeating them is safe. After 10 s without an answer the writer exits. The next start raises the epoch, and that waits for the orphan's lock or for its end.
 
-In [P-5](../../probes/p5-unknown-commit/RESULT.md) this gave the right answer for all 207 unknown commits, and 116 of them had committed.
+In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right answer for all 207 unknown commits, and 116 of them had committed. Step 5 is newer and hasn't been tested yet.
 
 **Settings for batch connections only**
 
@@ -481,7 +481,7 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) this gave the right answer fo
 |---|---|---|
 | `statement_timeout` | 500 ms | A batch never waits long for a lock. It doesn't cut a commit short |
 | `idle_in_transaction_session_timeout` | 2 s | Ends most orphans before step 3 has to |
-| Connection settings | One set for each connection, with one address and `sslmode=verify-full` | With a shared one, the next row would stop the pool from ever connecting again |
+| Connection settings | One set for each connection, with one address and `sslmode=verify-full` | The refused second dial below counts for one connection. With shared settings the pool could never connect again |
 | `enable_seqscan` | `off` | A new cell has no statistics yet, so PostgreSQL reads whole tables. In one test a batch's statements took 17–19 ms, and 3–4 ms with this |
 | Second dial | Refused | By default the Go driver sends a cancel request when a `COMMIT` times out. That ends the wait for the copy and shows a row that no other copy has (seen in P-5) |
 
