@@ -19,5 +19,5 @@ ADR-0001 also warned that prototype code tends to survive into production. That 
 ## Consequences
 
 - The deleted code and its 37 tests are in the history: the last commit that has them is `22fa74e`. The test names there are a useful list of cases for step 1 and step 2.
-- The root module has no dependencies until step 1 brings back worklease, at v1.1.0 or later.
+- The root module gets the PostgreSQL driver at step 0, and worklease at step 1, at v1.1.0 or later.
 - Until step 0 is written, CI checks little more than that the code compiles.
