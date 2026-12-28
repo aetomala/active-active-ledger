@@ -1,6 +1,6 @@
 # Ledger design
 
-**Status:** §2, §3 and §5 are ready to build step 0 from. The later parts have known problems, listed by step in §15. **Date:** 2026-12-27.
+**Status:** §2, §3 and §5 are ready to build step 0 from. The later parts have known problems, listed by step in §15. **Date:** 2026-12-28.
 
 A bank ledger that starts as one small part in one place and grows, step by step, until two cloud providers take writes at the same time. Each account always has exactly one writer. At every step the bank has a ledger that is correct and can be run.
 
@@ -20,7 +20,7 @@ Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probe
 **What it does**
 
 - Posts double-entry transfers between accounts of one bank. Many banks (tenants) can share the ledger.
-- Rejects a debit that would take an account below zero, unless the account allows it.
+- Rejects a debit that would take an account below zero, unless the account allows it or is a clearing account (§7).
 - Gives every request exactly one result, however often the client retries within 30 days (§5.2).
 - Keeps an audit trail that can't be changed without anyone noticing.
 - Tells other systems about every committed posting, and never misses one.
@@ -51,7 +51,7 @@ A rule holds from the step where its parts exist, and no later step may break it
 | # | Rule | From step |
 |---|---|---|
 | **R1** | Every account has one home cell, and every cell has one writer at a time | 0 |
-| **R2** | Every write to a cell is an item in its writer's batch. Only a new owner's fence (§5.4) is written outside one | 0 |
+| **R2** | Every write to a cell is an item in its writer's batch. Only two things are written outside one: a new owner's fence (§5.4), and the schema with the cell's first rows (§3.4) | 0 |
 | **R3** | Money moves in balanced entries that are never updated or deleted. A correction is a new entry | 0 |
 | **R4** | The idempotency row commits in the same transaction as the money | 0 |
 | **R5** | The database itself checks the writer's epoch in every batch. Lease timing decides when to start, never what is safe | 0 |
@@ -75,7 +75,7 @@ A rule holds from the step where its parts exist, and no later step may break it
 
 ### 3.1 Cells and locations
 
-A **cell** is a slice of customers with its own PostgreSQL, its own writer and its own hash chain. Customers are assigned to cells, not accounts, so a transfer between one customer's accounts never leaves the cell. There are 64 cells, about 780,000 customers each.
+A **cell** is a slice of customers with its own PostgreSQL, its own writer and its own hash chain. Customers are assigned to cells, not accounts, so a transfer between one customer's accounts never leaves the cell. There are 64 cells, numbered 0 to 63, with about 780,000 customers each.
 
 **Why cells exist from launch.** Moving a cell between places is something this design has to do well anyway (§6.7). Splitting customers out of a shared database is a much harder job, and [`migration.md`](migration.md) shows what it takes. A bank that launches with 64 cells never has to do it.
 
@@ -154,11 +154,12 @@ Identity, keys and the edge in front of the gateways are named here as interface
 One PostgreSQL instance holds one cell. This is the schema of step 0. Later steps mostly add tables. What they are known to change is in §15 and in [`migration.md` §4](migration.md#4-what-the-databases-need).
 
 ```sql
--- One row. Only a new owner raises the epoch.
+-- One row. Only a new owner or a schema upgrade (§3.4) raises the epoch.
 CREATE TABLE cell_fence (
   cell_id TEXT   PRIMARY KEY,
   epoch   BIGINT NOT NULL
 );
+CREATE UNIQUE INDEX cell_fence_one_row ON cell_fence ((true));
 
 -- Every epoch that became an owner, and where. A copy that shows the current
 -- epoch's row shares the primary's history (R7).
@@ -175,10 +176,11 @@ CREATE TABLE cell_counters (
   last BIGINT NOT NULL
 );
 
--- The buckets this cell holds, and the last account number given out in each.
+-- The buckets this cell holds, and the counter part of the last account number
+-- given out in each. 4,159 is the bucket of cell 63 (§3.1).
 CREATE TABLE cell_buckets (
-  bucket       INT    PRIMARY KEY CHECK (bucket >= 0),
-  last_account BIGINT NOT NULL DEFAULT 0
+  bucket       INT    PRIMARY KEY CHECK (bucket BETWEEN 0 AND 4159),
+  last_account BIGINT NOT NULL DEFAULT 0 CHECK (last_account BETWEEN 0 AND 999999999999)
 );
 
 CREATE TABLE accounts (
@@ -187,13 +189,15 @@ CREATE TABLE accounts (
   tenant            TEXT    NOT NULL,
   customer          TEXT,   -- NULL for the bank's own accounts
   class             TEXT    NOT NULL DEFAULT 'customer',
-  currency          CHAR(3) NOT NULL,
+  currency          CHAR(3) NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   balance_minor     BIGINT  NOT NULL DEFAULT 0,
   account_seq       BIGINT  NOT NULL DEFAULT 0,
   overdraft_allowed BOOLEAN NOT NULL DEFAULT false,
   status            TEXT    NOT NULL DEFAULT 'open' CHECK (status IN ('open', 'frozen', 'closed')),
+  -- -5 would otherwise count as bucket 0.
+  CONSTRAINT account_number CHECK (id % 1000000000000 > 0),
   CONSTRAINT account_class CHECK (class IN ('customer', 'clearing', 'settlement', 'sub_ledger')),
-  CONSTRAINT account_customer CHECK (class <> 'customer' OR customer IS NOT NULL),
+  CONSTRAINT account_customer CHECK ((class IN ('customer', 'sub_ledger')) = (customer IS NOT NULL)),
   -- A clearing account is below zero while another cell owes this one (§7).
   CONSTRAINT balance_floor CHECK (balance_minor >= 0 OR overdraft_allowed OR class = 'clearing')
 );
@@ -202,7 +206,7 @@ CREATE TABLE accounts (
 CREATE TABLE account_changes (
   account_id        BIGINT      NOT NULL REFERENCES accounts,
   change_no         BIGINT      NOT NULL,
-  status            TEXT        NOT NULL,
+  status            TEXT        NOT NULL CHECK (status IN ('open', 'frozen', 'closed')),
   overdraft_allowed BOOLEAN     NOT NULL,
   epoch             BIGINT      NOT NULL,
   changed_at        TIMESTAMPTZ NOT NULL,
@@ -215,7 +219,7 @@ CREATE TABLE account_changes (
 CREATE TABLE idempotency (
   tenant       TEXT        NOT NULL,
   key          UUID        NOT NULL,
-  request_hash BYTEA       NOT NULL,
+  request_hash BYTEA       NOT NULL CHECK (octet_length(request_hash) = 32),
   txn_id       UUID,
   status_code  SMALLINT    NOT NULL,
   response     JSONB       NOT NULL,
@@ -230,8 +234,8 @@ CREATE TABLE transactions (
   tenant       TEXT        NOT NULL,
   kind         TEXT        NOT NULL,
   amount_minor BIGINT      NOT NULL CHECK (amount_minor > 0),
-  currency     CHAR(3)     NOT NULL,
-  request_hash BYTEA       NOT NULL,
+  currency     CHAR(3)     NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
+  request_hash BYTEA       NOT NULL CHECK (octet_length(request_hash) = 32),
   first_seq    BIGINT      NOT NULL,
   created_at   TIMESTAMPTZ NOT NULL DEFAULT now()
 );
@@ -243,7 +247,7 @@ CREATE TABLE entries (
   account_id    BIGINT      NOT NULL REFERENCES accounts,
   account_seq   BIGINT      NOT NULL,
   amount_minor  BIGINT      NOT NULL CHECK (amount_minor <> 0),  -- debit < 0, credit > 0
-  currency      CHAR(3)     NOT NULL,
+  currency      CHAR(3)     NOT NULL CHECK (currency ~ '^[A-Z]{3}$'),
   balance_after BIGINT      NOT NULL,
   kind          TEXT        NOT NULL,
   reverses      UUID,
@@ -251,8 +255,8 @@ CREATE TABLE entries (
   posted_at     TIMESTAMPTZ NOT NULL,
   actor TEXT NOT NULL, channel TEXT NOT NULL, request_id TEXT NOT NULL,
   reason_code TEXT NOT NULL DEFAULT '', policy_version TEXT NOT NULL DEFAULT '',
-  prev_hash     BYTEA       NOT NULL,
-  hash          BYTEA       NOT NULL,
+  prev_hash     BYTEA       NOT NULL CHECK (octet_length(prev_hash) = 32),
+  hash          BYTEA       NOT NULL CHECK (octet_length(hash) = 32),
   UNIQUE (account_id, account_seq)
 );
 
@@ -276,7 +280,49 @@ CREATE TABLE outbox (
 - `UNIQUE (account_id, account_seq)` is a second line of defense. If two writers ever got past the fence, their numbers would collide here. Don't drop it for speed.
 - Every event has a `txn_id`. An event without a transaction builds one, UUIDv5 of the cell, the bank and its cause.
 - An entry always moves money. A marker, such as the end of a statement period, isn't an entry.
-- Grants forbid `UPDATE` and `DELETE` on `entries`, `transactions`, `account_changes` and `cell_owners`.
+
+**Two roles.** Neither can log in. A deployment creates its own logins and makes them members of one role.
+
+- `ledger_owner` owns the tables and applies the schema (§3.4).
+- `ledger_writer` is the writer. It has the rights below and no others, so it can't change or delete a row in `entries`, `transactions`, `account_changes` or `cell_owners`, and it can't empty any table.
+- Grants don't stop the owner or a superuser. The hash chain (§5.6) shows a change they make to `entries`.
+
+```sql
+GRANT SELECT, UPDATE (epoch) ON cell_fence TO ledger_writer;
+GRANT SELECT, INSERT ON cell_owners TO ledger_writer;
+GRANT SELECT, INSERT, UPDATE (last) ON cell_counters TO ledger_writer;
+GRANT SELECT, UPDATE (last_account) ON cell_buckets TO ledger_writer;
+GRANT SELECT, INSERT, UPDATE (balance_minor, account_seq, overdraft_allowed, status) ON accounts TO ledger_writer;
+GRANT SELECT, INSERT ON account_changes, transactions, entries TO ledger_writer;
+GRANT SELECT, INSERT, DELETE ON idempotency TO ledger_writer;
+GRANT SELECT, INSERT ON outbox TO ledger_writer;
+```
+
+### 3.4 Applying the schema
+
+A cell runs on PostgreSQL 17, from 17.12 on. Its database belongs to `ledger_owner` and uses the encoding `UTF8` and the built-in locale `C.UTF-8`, so every copy sorts text the same way, whatever its operating system.
+
+The schema is a list of numbered SQL files, `0001_initial.sql` first. The program that applies them is part of the ledger. It runs as a member of `ledger_owner`, and does everything in one transaction:
+
+1. Take a lock, so that only one runs at a time.
+2. Check the PostgreSQL version, the encoding, the locale and the two roles. If one is wrong, stop.
+3. Compare the files with the table below. A file that has changed since it was applied, or a version that the program doesn't know, is an error.
+4. If files are missing in the database, raise the epoch in `cell_fence`, then apply them in order and record each one. A new cell has no fence yet, and no writer can start without one.
+
+```sql
+-- Every schema file that was applied. sha256 covers the bytes of the file.
+CREATE TABLE schema_migrations (
+  version    INT         PRIMARY KEY CHECK (version > 0),
+  name       TEXT        NOT NULL,
+  sha256     BYTEA       NOT NULL CHECK (octet_length(sha256) = 32),
+  applied_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+GRANT SELECT ON schema_migrations TO ledger_writer;
+```
+
+Raising the epoch stops a writer that is still running: the upgrade waits for its open batch, and its next batch reads the new epoch (§5.4). An upgrade isn't an owner, so it adds no row to `cell_owners`.
+
+A file never changes after it was merged. There is no way back to an older schema: a mistake is corrected by the next file.
 
 ---
 
@@ -363,6 +409,8 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 | `422` | Declined, or the key was used before with a different request. Final for this key, for 30 days |
 | `421` | This writer doesn't own the account. The gateway refreshes its map and retries |
 | `503` | Try again with the **same** key. The outcome may be unknown |
+
+"The same body" means the same JSON value. The order of its fields can differ.
 
 `GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
 
@@ -452,7 +500,7 @@ UPDATE cell_fence SET epoch = epoch + 1 WHERE cell_id = $1 RETURNING epoch;
 INSERT INTO cell_owners (epoch, location) VALUES ($2, $3);  -- $2: the epoch just returned
 ```
 
-Two old writers can't take turns: a writer that finds a higher epoch exits, and only a start raises it. Step 1 begins with generation 1 (§6.3), so its epochs are higher than any that step 0 used.
+Two old writers can't take turns: a writer that finds a higher epoch exits, and only a start or a schema upgrade (§3.4) raises it. Step 1 begins with generation 1 (§6.3), so its epochs are higher than any that step 0 used.
 
 The fence lives in each copy, so it stops old **writers**, not old **primaries**. §6 deals with those.
 
@@ -756,7 +804,7 @@ CREATE TABLE transfer_reversals (
 
 **Busy bank accounts**
 
-- **Many credits** (a large merchant): each cell keeps a child account that takes credits locally and moves them to the parent every few seconds. Debits happen only at the parent.
+- **Many credits** (a large merchant): each cell keeps a child account (class `sub_ledger`, with the merchant as its customer) that takes credits locally and moves them to the parent every few seconds. Debits happen only at the parent.
 - **Many debits** (payroll, incoming wires): each cell gets a settlement account that is funded before the batch, so each item stays in the customer's cell. It never goes below zero. If it runs short, the rest of the batch waits for a top-up.
 
 ---
@@ -900,6 +948,7 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 
 | Item | Needed by |
 |---|---|
+| Where a schema upgrade (§3.4) gets its epoch, once the lease supplies it | Step 1 |
 | Moving old entries out of a cell. `transactions` stays (§5.2) | Step 2 |
 | Moving copies and etcd members from zones to providers: rehearse §4, step 3 | Step 3 |
 | The edge, identity and keys without a single provider | Step 3 |
