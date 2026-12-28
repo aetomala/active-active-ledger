@@ -11,7 +11,7 @@ The design is in [`docs/design/`](docs/design/ledger.md).
 | Path | What it is |
 |---|---|
 | `ledger/` | Money in minor units, entries and the hash chain ([`ledger.md` §5.6](docs/design/ledger.md#56-money)) |
-| `model/` | An exhaustive check of the flip and rollback version rules in [`migration.md` §6](docs/design/migration.md). `python3 model/flip.py 9` |
+| `model/` | An exhaustive check of the flip and rollback version rules in [`migration.md` §7](docs/design/migration.md#7-rolling-a-cell-back). `python3 model/flip.py 9` |
 | `probes/` | One folder per question, with how it was measured and the result |
 | `docs/design/` | The design: the ledger, and the migration from an existing one |
 | `docs/adr/` | Decisions |

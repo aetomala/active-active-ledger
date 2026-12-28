@@ -209,7 +209,7 @@ func TestLowerEpochLeavesNoTrace(t *testing.T) {
 	}
 }
 
-// The database's clock decides when a move's fence ends (migration.md §5), and it
+// The database's clock decides when a move's fence ends (migration.md §4), and it
 // has to be clock_timestamp(): now() stands still while a transaction waits.
 func TestFenceEndsByTheDatabaseClock(t *testing.T) {
 	s, ctx := pgtest.Primary(t), context.Background()
