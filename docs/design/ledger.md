@@ -11,7 +11,7 @@ A bank ledger that starts as one small part in one place and grows, step by step
 | `consumers.md` | The event contract, fraud, notifications, statements. Written when step 2 needs it |
 | `cards.md` | Card approvals while a cell is paused. Written when a bank that issues cards needs it |
 
-Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probes/). A number here is an **estimate** unless it links to a probe or says that it was measured. §16 maps the sections of the earlier design (v1.26), which the probe results still cite.
+Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probes/). A number here is an **estimate** unless it links to a probe or says that it was measured.
 
 ---
 
@@ -940,7 +940,7 @@ An independent review found these. Don't build a later step from the text above 
 |---|---|---|
 | Every confirming copy really has the commit, with a real agent | Tried once without an agent | P-7 |
 | A stalled disk at every line of a takeover, and while serving | Fakes only | P-8 |
-| Lease expiry with worklease's own etcd backend | A prototype backend | P-1 |
+| Lease expiry with worklease's own etcd backend | A trial backend | P-1 |
 | A whole takeover, 100 times | ~14–24 s, estimated | P-4 |
 | A `CHECKPOINT` and a clean stop under load | Under 5 s, assumed | P-9 |
 | A transfer delivered twice | The SQL only | P-6 |
@@ -948,25 +948,3 @@ An independent review found these. Don't build a later step from the text above 
 | Leases with ~320 holders and the real disks | One machine: 64 holders, and 320 in 8 runs | P-1 |
 
 **Starting values to tune:** 50 items or 5 ms per batch; 1 s and 2,000 requests in the queue; 1,000 rows per pruning item; 10 s lease, 2 s renewal, a pause with 2 s left; 500 ms per etcd request; 5 s per takeover step; 10 s before a lagging copy leaves the set; 100 ms and 750 ms polls.
-
----
-
-## 16. Where the earlier sections went
-
-Probe results and some code comments cite design v1.26.
-
-| v1.26 | Here |
-|---|---|
-| §3.3 | §7 |
-| §4.2 | §6.2, §6.3 |
-| §4.3 | §5.4 |
-| §4.4 | §5.3, §5.5, §6 |
-| §4.5 | §6.4–§6.8 |
-| §5.1, §5.2 | §5.2, §10 |
-| §5.3 | §5.6 |
-| §5.4, §5.5 | §8 |
-| §5.7 | §9; card stand-in goes to `cards.md` |
-| §5.8, §5.9, §13.1 | §10; the rest goes to `consumers.md` |
-| §6 | `migration.md` |
-| §7 | §11 |
-| §8, §9 | §12, §13. Some signals have shorter names |

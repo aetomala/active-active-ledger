@@ -2,7 +2,7 @@
 
 **Yes.** In 3,000 takeovers under load, no old batch landed after the raise.
 
-**Setup:** PostgreSQL 17.12, one primary, one machine, design v1.26 §4.3. An old writer at epoch 42 commits batches in a loop. At a random moment the new owner raises the fence to 43, reads the tail, and writes three batches. A takeover is broken if an old row appears that wasn't in that tail.
+**Setup:** PostgreSQL 17.12, one primary, one machine. The fence is the one in [`ledger.md` §5.4](../../docs/design/ledger.md#54-the-fence). An old writer at epoch 42 commits batches in a loop. At a random moment the new owner raises the fence to 43, reads the tail, and writes three batches. A takeover is broken if an old row appears that wasn't in that tail.
 
 | Variant | Takeovers | Old batches committed | Broken |
 |---|---|---|---|

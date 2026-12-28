@@ -1,6 +1,6 @@
 // Package p2 asks: does the cell_fence check stop an old writer on real
 // PostgreSQL? The design says that an old-epoch batch either commits before the
-// raise, where the new owner finds it, or aborts (§4.3).
+// raise, where the new owner finds it, or aborts (ledger.md §5.4).
 package p2
 
 import (
@@ -209,7 +209,7 @@ func TestLowerEpochLeavesNoTrace(t *testing.T) {
 	}
 }
 
-// The database's clock decides when a flip's fence ends (§6.1 rule 7), and it
+// The database's clock decides when a move's fence ends (migration.md §4), and it
 // has to be clock_timestamp(): now() stands still while a transaction waits.
 func TestFenceEndsByTheDatabaseClock(t *testing.T) {
 	s, ctx := pgtest.Primary(t), context.Background()

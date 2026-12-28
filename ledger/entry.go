@@ -11,8 +11,8 @@ import (
 type Entry struct {
 	CellID     string
 	Seq        uint64 // per-cell, gap-free, assigned by the single writer
-	AccountSeq uint64 // per-account order (§5.2)
-	TxnID      string // deterministic from the idempotency key (#15)
+	AccountSeq uint64 // per-account order
+	TxnID      string // deterministic (ledger.md §5.2)
 	AccountID  string
 	Amount     Money  // signed: debit < 0, credit > 0
 	Kind       string // posting, reversal, sweep, migration, cutoff (a zero-amount statement marker, with no parent transaction)
@@ -20,7 +20,7 @@ type Entry struct {
 	PostedAt   time.Time
 	Epoch      uint64 // fencing token of the owner that wrote it
 
-	// Who and why (§5.5). Hashed too, so the audit fields can't change
+	// Who and why. Hashed too, so the audit fields can't change
 	// without breaking the chain.
 	Actor, Channel, RequestID, ReasonCode, PolicyVersion string
 

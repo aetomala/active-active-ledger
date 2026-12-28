@@ -1,6 +1,6 @@
 // Package p5 asks: when a COMMIT returns an error, can the writer find out
 // whether it happened? The design says yes, through a standby's flush position
-// and pg_xact_status (§4.4 "A commit error is an unknown outcome").
+// and pg_xact_status (ledger.md §5.5).
 package p5
 
 import (

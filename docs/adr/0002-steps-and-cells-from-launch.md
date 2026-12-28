@@ -5,7 +5,7 @@
 
 ## Context
 
-The earlier design (v1.26) began with a bank that already had a ledger on one provider. Most of its hardest part was getting customers out of that ledger. It lived outside this repo, in one long document that also held the code.
+The earlier design began with a bank that already had a ledger on one provider. Most of its hardest part was getting customers out of that ledger. It lived outside this repo, in one long document that also held the code.
 
 A ledger that is built new has a choice. It can start as one database and be split later, or it can have cells from the first day.
 
@@ -22,4 +22,3 @@ A ledger that is built new has a choice. It can start as one database and be spl
 - Going active-active moves cells and copies. It never splits customers out of a shared database.
 - Transfers between cells have to work before launch, and the bank runs 64 PostgreSQL instances from the start.
 - A bank that launches after step 2 doesn't survive the loss of its provider until step 3 is done.
-- Code comments and probe results still cite v1.26. `ledger.md` §16 maps those sections.

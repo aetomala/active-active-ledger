@@ -4,7 +4,7 @@
 
 **Setup:** PostgreSQL 17.12, one primary and two standbys (`ANY 1 (b, c)`), all on one machine with 2 cores and one disk. Each standby is behind a proxy that adds a 1.5 ms round trip. 2 million accounts. A batch reads the fence, the keys and the accounts, decides in memory, computes the hash chain, and writes seven sets of rows: 12 round trips with `BEGIN` and `COMMIT`. One run.
 
-| | Design v1.26 (§7) | Measured |
+| | Estimated before | Measured |
 |---|---|---|
 | Statements, batch of 50 | 15–16 ms, p99 26–27 ms | 4.8 ms, p99 9.7 ms |
 | Batch commit p99 | ≤ 20 ms | 10.2 ms |
