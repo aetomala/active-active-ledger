@@ -1,7 +1,7 @@
 // Package p3 asks: what does a writer batch cost, with the fence, the counter
 // rows and the hash chain, when a commit waits for a standby? The design
 // expects a batch commit p99 of at most 20 ms, a posting p99 of about 50 ms at
-// the skewed peak, and ~1,000 postings/s at p99 (§7).
+// the skewed peak, and ~1,000 postings/s at p99 (ledger.md §5.3).
 package p3
 
 import (
@@ -66,7 +66,7 @@ func uid(n int64) (u [16]byte) { // spread like a hash, so index inserts land ev
 
 type cost struct{ statements, commit time.Duration }
 
-// post commits one batch the way §4.4 describes: read everything at once,
+// post commits one batch the way ledger.md §5.3 describes: read everything at once,
 // decide in memory, write everything with array inserts.
 func (w *writer) post(ctx context.Context, items []posting) (cost, error) {
 	start := time.Now()
