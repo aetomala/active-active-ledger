@@ -38,8 +38,8 @@ func TestSchema(t *testing.T) {
 
 // ===== Connections =====
 
-// admin returns a connection as the administrator. If there is no PostgreSQL,
-// the test is skipped, or fails if one is required.
+// admin returns a connection as the administrator. Without an address for it, the
+// test is skipped, or fails if PostgreSQL is required.
 func admin(ctx context.Context) *pgx.Conn {
 	GinkgoHelper()
 	if os.Getenv(dsnEnv) == "" {
@@ -143,7 +143,7 @@ func read[T any](ctx context.Context, c *pgx.Conn, sql string) T {
 	return v
 }
 
-// list returns the first column of all rows that sql selects.
+// list returns all rows of sql, which selects one column of text.
 func list(ctx context.Context, c *pgx.Conn, sql string) []string {
 	GinkgoHelper()
 	rows, _ := c.Query(ctx, sql) // An error comes out of CollectRows

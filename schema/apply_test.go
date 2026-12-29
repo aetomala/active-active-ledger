@@ -9,6 +9,7 @@ import (
 	"testing/fstest"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -20,6 +21,7 @@ const (
 	newest     = "SELECT max(version) FROM schema_migrations"
 	fence      = "SELECT epoch FROM cell_fence WHERE cell_id = '17' FOR SHARE" // As a batch reads it
 	setUp      = "INSERT INTO cell_fence VALUES ('17', 4)"
+	held       = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
 
 	// The lock's number is written out: an older program must wait for the
 	// same one.
@@ -181,12 +183,13 @@ var _ = Describe("Apply", func() {
 				Expect(read[int](ctx, admins, fence)).To(Equal(4))
 				Expect(string(owner.PgConn().TxStatus())).To(Equal("I"), "a transaction is still open")
 				Expect(read[string](ctx, owner, "SELECT current_user::text")).To(Equal(ownerLogin), "the role wasn't given back")
+				Expect(read[int](ctx, admins, held)).To(Equal(0), "the lock is still held")
 			})
 
 			It("raises the epoch once for an upgrade, without a new owner", func() {
 				Expect(apply(ctx, owner, with())).To(Equal(1))
 				run(ctx, admins, setUp)
-				Expect(apply(ctx, owner, with("CREATE TABLE x2 (a int)", "CREATE TABLE x3 (a int)"))).To(Equal(2))
+				Expect(apply(ctx, owner, with("CREATE TABLE x2 (a int)", "ALTER TABLE x2 ADD b int"))).To(Equal(2)) // The second needs the first
 				Expect(read[int](ctx, admins, fence)).To(Equal(5))
 				Expect(read[int](ctx, admins, "SELECT count(*) FROM cell_owners")).To(Equal(0))
 				Expect(read[int](ctx, admins, newest)).To(Equal(3))
@@ -282,8 +285,8 @@ var _ = Describe("Apply", func() {
 			})
 
 			It("refuses a file that has changed", func() {
-				Expect(apply(ctx, owner, with("SELECT 1"))).To(Equal(2))
-				_, err := apply(ctx, owner, with("SELECT 1 ", "CREATE TABLE x3 (a int)"))
+				Expect(apply(ctx, owner, with("SELECT 1", "SELECT 2"))).To(Equal(3))
+				_, err := apply(ctx, owner, with("SELECT 1 ", "SELECT 2", "CREATE TABLE x4 (a int)")) // Not the newest one
 				Expect(err).To(MatchError(ErrChanged))
 				Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
 			})
@@ -313,6 +316,7 @@ var _ = Describe("Apply", func() {
 				_, err := apply(ctx, owner, with("SELECT 1/0"))
 				Expect(code(err)).To(Equal("22012"))
 				Expect(string(owner.PgConn().TxStatus())).To(Equal("I"), "a transaction is still open")
+				Expect(read[int](ctx, admins, held)).To(Equal(0), "the lock is still held")
 				Expect(read[int](ctx, admins, tableCount)).To(Equal(0))
 			})
 
@@ -368,10 +372,9 @@ var _ = Describe("Apply", func() {
 
 			It("says that the outcome is unknown when the answer to the commit is lost", func() {
 				cfg := config(ownerLogin, name)
-				dial := cfg.DialFunc
-				cfg.DialFunc = func(ctx context.Context, network, address string) (net.Conn, error) {
-					c, err := dial(ctx, network, address)
-					return deafConn{c, new(atomic.Bool)}, err
+				// After TLS, if the server has it. Before, the COMMIT can't be seen.
+				cfg.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, c net.Conn) (net.Conn, error) {
+					return deafConn{c, new(atomic.Bool)}, nil
 				}
 				n, err := Apply(ctx, open(ctx, cfg))
 				Expect(err).To(MatchError(ContainSubstring("outcome unknown")))
@@ -392,6 +395,13 @@ var _ = Describe("Apply", func() {
 			Expect(Apply(ctx, owner)).To(Equal(1))
 			Expect(read[string](ctx, owner, "SHOW search_path")).To(Equal("other"), "the search path wasn't given back")
 			Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
+		})
+
+		It("waits for the disk, whatever the login's own setting is", func() {
+			run(ctx, owner, "SET synchronous_commit = off")
+			Expect(apply(ctx, owner, with("CREATE TABLE seen AS SELECT current_setting('synchronous_commit') AS v"))).To(Equal(2))
+			Expect(read[string](ctx, admins, "SELECT v FROM seen")).To(Equal("on"))
+			Expect(read[string](ctx, owner, "SHOW synchronous_commit")).To(Equal("off"), "the setting wasn't given back")
 		})
 
 		It("upgrades a cell that has no fence row yet", func() {
@@ -458,6 +468,23 @@ var _ = Describe("Apply", func() {
 			},
 				Entry("with PostgreSQL's own isolation level", "read committed"),
 				Entry("with a login that has a stricter one", "repeatable read"),
+			)
+
+			DescribeTable("stops an upgrade when the context ends", func(hold string) {
+				run(ctx, writer, "BEGIN")
+				run(ctx, writer, hold)
+				done := start(owner, with("SELECT pg_advisory_xact_lock(7)"))
+				Eventually(waiting(ctx, admins, ownerLogin)).WithContext(ctx).Should(Equal(1))
+				cancel()
+				var r result
+				Eventually(done).WithTimeout(waitLimit).Should(Receive(&r))
+				Expect(r.err).To(MatchError(context.Canceled))
+
+				ctx, cancel = context.WithTimeout(context.Background(), waitLimit)
+				Expect(read[int](ctx, admins, newest)).To(Equal(1))
+			},
+				Entry("while it waits for the open batch", fence),
+				Entry("while a file runs", "SELECT pg_advisory_xact_lock(7)"),
 			)
 
 			It("shows the new epoch to a batch that starts meanwhile", func() {

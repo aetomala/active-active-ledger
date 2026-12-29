@@ -33,9 +33,10 @@ var embedded embed.FS
 // fileName is the form of a file's name: four digits, then lowercase words.
 var fileName = regexp.MustCompile(`^[0-9]{4}_[a-z0-9_]+\.sql$`)
 
-// file is one numbered SQL file, as load read it. It is suitable for comparing
-// with the database and for running. It is never changed after load returns, so
-// it is safe for concurrent use.
+// file is one numbered SQL file — as load read it, or as applied found it in the
+// database, then without its contents. It is suitable for comparing the two and
+// for running what load read. It is never changed after load or applied returns,
+// so it is safe for concurrent use.
 type file struct {
 	// ===== Identity =====
 	version int    // The number in the name. The first is 1.
@@ -228,6 +229,11 @@ func apply(ctx context.Context, conn *pgx.Conn, fsys fs.FS) (int, error) {
 	// A login can have a search path of its own.
 	if _, err := tx.Exec(ctx, "SET LOCAL search_path = public"); err != nil {
 		return 0, fmt.Errorf("set the search path: %w", err)
+	}
+	// A login can have its commits confirmed before they are on disk. A crash
+	// could then take back an upgrade that was reported as done.
+	if _, err := tx.Exec(ctx, "SET LOCAL synchronous_commit = on"); err != nil {
+		return 0, fmt.Errorf("make the commit wait for the disk: %w", err)
 	}
 
 	// ===== STEP 7: Compare the Files =====

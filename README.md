@@ -25,7 +25,7 @@ An earlier prototype of the writer and a consumer was removed. [ADR-0004](docs/a
 make ci
 ```
 
-The tests of `schema/` need a PostgreSQL 17, from 17.12 on, and an administrator's connection to it. They create databases named `ledger_test_…` and drop them, and they create four roles that stay: `ledger_owner`, `ledger_writer`, `ledger_test_owner` and `ledger_test_writer`. The last two can log in with a known password, so don't use a server that others can reach.
+Most tests of `schema/` need a PostgreSQL 17, from 17.12 on, and an administrator's connection to it. They create databases named `ledger_test_…` and drop them, and they create four roles that stay: `ledger_owner`, `ledger_writer`, `ledger_test_owner` and `ledger_test_writer`. The last two can log in with a known password, so don't use a server that others can reach.
 
 ```bash
 export LEDGER_REQUIRE_POSTGRES=1
