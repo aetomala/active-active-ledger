@@ -13,7 +13,7 @@ ADR-0001 also warned that prototype code tends to survive into production. That 
 
 - The ledger is built here, step by step, as `ledger.md` §4 describes.
 - `cellowner/` and `consumer/` are deleted. New code is written from the design, not adapted from them.
-- `ledger/` stays, because probe P-3 uses it. It doesn't match the hash format of `ledger.md` §5.6 yet, so step 0 corrects it first.
+- `ledger/` stays. Step 0 corrects it to the hash format of `ledger.md` §5.6. Probe P-3 keeps a copy of the code that it measured.
 - `probes/` and `model/` stay. They are evidence, and nothing in the product may import them.
 
 ## Consequences

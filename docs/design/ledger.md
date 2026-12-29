@@ -553,7 +553,7 @@ Amounts are integers in the currency's minor unit, never floats. The number of d
 | 10 | `epoch` | Integer |
 | 11 | `actor`, `channel`, `request_id`, `reason_code`, `policy_version` | Text |
 
-An **integer** is 8 bytes, big-endian, two's complement. A **text** is its length in bytes as an integer, then its UTF-8 bytes. `ledger.Entry` in the code has no `balance_after` yet, so its hash doesn't match this table.
+An **integer** is 8 bytes, big-endian, two's complement. A **text** is its length in bytes as an integer, then its UTF-8 bytes.
 
 At step 0 `kind` is always `posting`, in `entries` and in `transactions`. A later step adds its own kinds.
 

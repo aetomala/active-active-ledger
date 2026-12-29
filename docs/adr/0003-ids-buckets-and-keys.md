@@ -37,4 +37,3 @@ An independent review of the design found choices that can't be changed after th
 - `transactions` grows by about 125 GB a year for each cell and copy (167 bytes a row, measured).
 - A payment that was declined more than 30 days ago can go through if its key is sent again.
 - A migration has to compute the new IDs from the old ledger's data, because the old formula was different.
-- `ledger.Entry` in the code doesn't match the hash format yet.
