@@ -120,6 +120,35 @@ func connectLate(ctx context.Context, name string) *pgx.Conn {
 	return open(ctx, cfg)
 }
 
+// mutedConn is a network connection that doesn't send a COMMIT, so no answer
+// comes. It is suitable for tests of a wait for the commit. It is safe for
+// concurrent use as far as net.Conn is, for one COMMIT.
+type mutedConn struct {
+	net.Conn               // The real connection
+	muted    chan struct{} // Closed when a COMMIT was held back
+}
+
+// Write sends b, unless it is a COMMIT. It has the errors of the real connection.
+func (c mutedConn) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), "\x0bcommit\x00") { // The whole statement, with its length before it
+		close(c.muted)
+		return len(b), nil
+	}
+	return c.Conn.Write(b)
+}
+
+// connectMuted is connect for the owner's login, through a mutedConn. It also
+// returns the channel that is closed when a COMMIT was held back.
+func connectMuted(ctx context.Context, name string) (*pgx.Conn, <-chan struct{}) {
+	GinkgoHelper()
+	muted := make(chan struct{})
+	cfg := config(ownerLogin, name)
+	cfg.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, c net.Conn) (net.Conn, error) {
+		return mutedConn{c, muted}, nil
+	}
+	return open(ctx, cfg), muted
+}
+
 // settingNames returns the part before " = " of each line.
 func settingNames(lines []string) []string {
 	names := make([]string, 0, len(lines))
@@ -355,6 +384,9 @@ var _ = Describe("Apply", func() {
 				run(ctx, admins, "ALTER ROLE "+ownerLogin+" IN DATABASE "+name+" SET session_replication_role = replica")
 				_, err := Apply(ctx, connect(ctx, ownerLogin, name))
 				Expect(err).To(MatchError(ErrServer))
+				run(ctx, admins, "SET session_replication_role = replica") // Only for this connection
+				_, err = Apply(ctx, admins)
+				Expect(err).To(MatchError(ErrServer))
 				Expect(read[int](ctx, admins, tableCount)).To(Equal(0))
 			})
 
@@ -416,6 +448,17 @@ var _ = Describe("Apply", func() {
 				Expect(read[int](ctx, admins, fence)).To(Equal(4))
 				Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
 				Expect(read[int](ctx, admins, newest)).To(Equal(1))
+			})
+
+			It("stops waiting for the answer to the commit when the context ends", func() {
+				c, muted := connectMuted(ctx, name)
+				done := make(chan error, 1)
+				go func() { _, err := Apply(ctx, c); done <- err }()
+				Eventually(ctx, muted).Should(BeClosed())
+				cancel()
+				var err error
+				Eventually(done).WithTimeout(waitLimit).Should(Receive(&err))
+				Expect(err).To(And(MatchError(context.Canceled), MatchError(ContainSubstring("outcome unknown"))))
 			})
 
 			DescribeTable("ends with PostgreSQL's error, and upgrades nothing, for a login", func(set, hold, want string) {
@@ -520,9 +563,9 @@ var _ = Describe("Apply", func() {
 			Expect(read[string](ctx, owner, "SHOW client_encoding")).To(Equal("LATIN1"), "the encoding wasn't given back")
 		})
 
-		// Each value is one that PostgreSQL gives without the login's setting. The
+		// Each value is one that PostgreSQL gives with its built-in defaults. The
 		// date is the exception: it has two meanings, so it must be an error.
-		DescribeTable("gives a file the same meaning, whatever the login's own setting is:", func(name, login, value, want string) {
+		DescribeTable("gives this the same meaning, whatever the login's own setting is:", func(name, login, value, want string) {
 			_, err := owner.Exec(ctx, "SELECT set_config($1, $2, false)", name, login)
 			Expect(err).NotTo(HaveOccurred())
 			before := read[string](ctx, owner, "SHOW "+name)
@@ -616,7 +659,7 @@ var _ = Describe("Apply", func() {
 			Expect(list(ctx, admins, `SELECT v FROM second ORDER BY v COLLATE "C"`)).To(Equal(own))
 		})
 
-		DescribeTable("gives a file the same meaning, whatever the file before it has done:", func(before, file, get, want string) {
+		DescribeTable("gives the next file the role and the listed settings again, after:", func(before, file, get, want string) {
 			Expect(apply(ctx, owner, with(before, file))).To(Equal(3))
 			Expect(read[string](ctx, admins, get)).To(Equal(want))
 		},

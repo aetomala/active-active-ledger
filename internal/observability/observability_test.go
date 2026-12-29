@@ -82,18 +82,18 @@ var _ = Describe("SlogLogger", func() {
 			log(sut)
 			Expect(out.String()).To(Equal(line))
 		},
-			Entry("for Debug", func(l observability.Logger) { l.Debug(ctx, "m", "k", 1) }, "level=DEBUG msg=m k=1 trace=t1\n"),
-			Entry("for Info", func(l observability.Logger) { l.Info(ctx, "m", "k", 1) }, "level=INFO msg=m k=1 trace=t1\n"),
-			Entry("for Warn", func(l observability.Logger) { l.Warn(ctx, "m", "k", 1) }, "level=WARN msg=m k=1 trace=t1\n"),
-			Entry("for Error", func(l observability.Logger) { l.Error(ctx, "m", "k", 1) }, "level=ERROR msg=m k=1 trace=t1\n"),
+			Entry("for Debug", func(l observability.Logger) { l.Debug(ctx, "m", "k", 1, "l", 2, "odd") }, "level=DEBUG msg=m k=1 l=2 !BADKEY=odd trace=t1\n"),
+			Entry("for Info", func(l observability.Logger) { l.Info(ctx, "m", "k", 1, "l", 2, "odd") }, "level=INFO msg=m k=1 l=2 !BADKEY=odd trace=t1\n"),
+			Entry("for Warn", func(l observability.Logger) { l.Warn(ctx, "m", "k", 1, "l", 2, "odd") }, "level=WARN msg=m k=1 l=2 !BADKEY=odd trace=t1\n"),
+			Entry("for Error", func(l observability.Logger) { l.Error(ctx, "m", "k", 1, "l", 2, "odd") }, "level=ERROR msg=m k=1 l=2 !BADKEY=odd trace=t1\n"),
 		)
 
 		It("adds the values of With to every line, and leaves the first logger alone", func() {
-			with := sut.With("cell", 17)
+			with := sut.With("cell", 17, "location", "a", "odd")
 			with.Info(ctx, "a")
 			with.Info(ctx, "b", "k", 1)
 			sut.Info(ctx, "c")
-			Expect(out.String()).To(Equal("level=INFO msg=a cell=17 trace=t1\nlevel=INFO msg=b cell=17 k=1 trace=t1\nlevel=INFO msg=c trace=t1\n"))
+			Expect(out.String()).To(Equal("level=INFO msg=a cell=17 location=a !BADKEY=odd trace=t1\nlevel=INFO msg=b cell=17 location=a !BADKEY=odd k=1 trace=t1\nlevel=INFO msg=c trace=t1\n"))
 		})
 	})
 })

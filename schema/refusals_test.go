@@ -196,10 +196,10 @@ UNION ALL
 SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
 WHERE c.relnamespace = 'public'::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conindid = i.indexrelid AND contype IN ('p', 'u', 'x'))`
 
-	// Everything that could change what a statement does or what a crash leaves,
-	// and that the design doesn't have: triggers, also PostgreSQL's own when they
-	// are switched off, rules, row security, tables that aren't written to the
-	// log, and other kinds of relations than tables and indexes.
+	// Things that change what a statement does or what a crash leaves, and that the
+	// design doesn't have: triggers, also PostgreSQL's own when they are switched
+	// off, rules, row security, tables that aren't written to the log, and other
+	// kinds of relations than tables and indexes.
 	surprises = `
 SELECT 'trigger ' || tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
 WHERE c.relnamespace = 'public'::regnamespace AND NOT (tgisinternal AND tgenabled = 'O')

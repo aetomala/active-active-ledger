@@ -548,7 +548,7 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right a
 | `synchronous_commit` | `on` | A login with another value could lose a confirmed posting in a crash |
 | `client_encoding`, `search_path`, `TimeZone` | `UTF8`, `public`, `UTC` | With another encoding, other text is stored than was hashed |
 | `lock_timeout`, `transaction_timeout`, `idle_session_timeout` | 0 | The limits are the ones in this table |
-| `session_replication_role` | Must be `origin`, checked at the start | Any other value turns foreign keys off, and the writer may not set it |
+| `session_replication_role` | Must be `origin`, checked at the start | `replica` turns foreign keys off, and the writer may not set it |
 
 ### 5.6 Money
 

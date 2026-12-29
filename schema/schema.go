@@ -92,10 +92,13 @@ type setting struct {
 	value string // As set_config takes it
 }
 
-// settings are the settings that could give two cells different data from one
-// file. A login, a database and a server can each have their own value, and the
-// hash of the file would still match. Each comment says what another value could
-// do.
+// settings are settings that could give two cells different data from one file. A
+// login, a database and a server can each have their own value, and the hash of
+// the file would still match. Each comment says what another value could do.
+//
+// The list isn't complete, and can't be. So a file must not depend on any other
+// setting, for example lc_messages, on the order of rows without ORDER BY, or on
+// what a file before it leaves in the session, such as a temporary table.
 var settings = []setting{
 	// ===== Where, and How Safely =====
 	{"search_path", "public, pg_temp"}, // A table would be created in another schema, or a temporary one found first
@@ -116,7 +119,7 @@ var settings = []setting{
 	// ===== How a Value Becomes a Text =====
 	{"bytea_output", "hex"},                             // '\x61' would be a
 	{"extra_float_digits", "1"},                         // A fraction would have fewer digits
-	{"lc_monetary", "C"},                                // An amount would have a currency sign
+	{"lc_monetary", "C"},                                // An amount would have another currency sign
 	{"lc_numeric", "C"},                                 // A number would have another decimal sign
 	{"lc_time", "C"},                                    // A month would have another name
 	{"quote_all_identifiers", "off"},                    // A name would have quotes, also in the value of the next setting
@@ -152,7 +155,7 @@ type server struct {
 	member bool // ledger_writer is a member of another role, so it has that role's rights too
 
 	// ===== Session =====
-	replication string // As session_replication_role. Foreign keys only hold with origin.
+	replication string // As session_replication_role. Foreign keys are off with replica.
 }
 
 // readServer returns what the server and the database of tx say about
@@ -186,7 +189,7 @@ WHERE d.datname = current_database()`).
 //   - the encoding isn't UTF8, or the locale isn't PostgreSQL's own C.UTF-8
 //   - ledger_owner or ledger_writer is missing, can log in or is a superuser
 //   - ledger_writer is a member of another role
-//   - session_replication_role isn't origin, which would switch foreign keys off
+//   - session_replication_role isn't origin — with replica, foreign keys are off
 func (s server) check() error {
 	switch {
 	case s.version < minServer || s.version >= maxServer:
@@ -334,8 +337,9 @@ func apply(ctx context.Context, conn *pgx.Conn, fsys fs.FS) (int, error) {
 			return 0, fmt.Errorf("%w: %s ended the transaction", ErrFiles, f.name)
 		}
 		// A new cell gets all files in one transaction, an older one only the new.
-		// What a file sets must not reach the next one, or the two would differ. The
-		// last file needs it too, for its own row below and for the commit.
+		// Another role or another value of settings must not reach the next file, or
+		// the two would differ. The last file needs it too, for its own row below and
+		// for the commit.
 		if err := prepare(ctx, tx); err != nil {
 			return 0, fmt.Errorf("after %s: %w", f.name, err)
 		}

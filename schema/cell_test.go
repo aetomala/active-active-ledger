@@ -95,6 +95,9 @@ var _ = Describe("SetUp", func() {
 			It("returns the context error before it uses the connection", func() {
 				cancel()
 				Expect(SetUp(ctx, nil, 17, []int{217})).To(BeIdenticalTo(context.Canceled))
+				late, stop := context.WithTimeout(context.Background(), 0)
+				defer stop()
+				Expect(SetUp(late, nil, 17, []int{217})).To(BeIdenticalTo(context.DeadlineExceeded))
 			})
 
 			DescribeTable("refuses, before it uses the connection,", func(cell int, buckets ...int) {
@@ -201,6 +204,10 @@ var _ = Describe("SetUp", func() {
 				Expect(err).NotTo(HaveOccurred())
 				Expect(SetUp(ctx, owner, 17, []int{217})).To(MatchError(want))
 				Expect(read[int](ctx, admins, noRows)).To(Equal(0))
+
+				// The same rows are no reason to accept the schema.
+				run(ctx, admins, "INSERT INTO cell_fence VALUES ('17', 0); INSERT INTO cell_buckets VALUES (217), (4113)")
+				Expect(SetUp(ctx, owner, 17, []int{217})).To(MatchError(want))
 			},
 				Entry("an older schema", nil, false, ErrOutdated),
 				Entry("a newer schema", nil, true, ErrUnknownVersion),
@@ -223,9 +230,16 @@ var _ = Describe("SetUp", func() {
 			Expect(SetUp(ctx, owner, 17, all)).To(Succeed())
 		})
 
+		It("gives each of the 64 cells its own bucket", func() {
+			for cell := range 64 {
+				Expect(bucketsOf(cell, []int{217})).To(Equal([]int{217, 4096 + cell}))
+			}
+		})
+
 		DescribeTable("accepts", func(cell, bucket int, rows ...string) {
 			Expect(SetUp(ctx, owner, cell, []int{bucket})).To(Succeed())
 			Expect(list(ctx, admins, firstRowsAre)).To(Equal(rows))
+			Expect(SetUp(ctx, owner, cell, []int{bucket})).To(Succeed(), "the second time")
 		},
 			Entry("the first cell and the first bucket", 0, 0, "0 0", "0 0", "4096 0"),
 			Entry("the last cell and the last bucket", 63, 4095, "63 0", "4095 0", "4159 0"),
@@ -262,6 +276,16 @@ var _ = Describe("SetUp", func() {
 			run(ctx, writer, "BEGIN")
 			run(ctx, writer, "UPDATE cell_fence SET epoch = epoch + 1")
 			Eventually(start(owner)).WithTimeout(waitLimit / 2).Should(Receive(BeNil()))
+		})
+
+		It("stops waiting for the answer to the commit when the context ends", func() {
+			c, muted := connectMuted(ctx, name)
+			done := start(c)
+			Eventually(ctx, muted).Should(BeClosed())
+			cancel()
+			var err error
+			Eventually(done).WithTimeout(waitLimit).Should(Receive(&err))
+			Expect(err).To(And(MatchError(context.Canceled), MatchError(ContainSubstring("outcome unknown"))))
 		})
 
 		DescribeTable("stops waiting when the context ends", func(hold string) {
