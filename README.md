@@ -2,7 +2,7 @@
 
 A bank ledger that grows from one database into one that takes writes in two cloud providers, while each account still has exactly one writer.
 
-**Status:** the design is ready for step 0. No product code exists yet.
+**Status:** step 0 is being built. The schema of a cell exists, and the code that applies it. The writer and the API don't exist yet.
 
 The design is in [`docs/design/`](docs/design/ledger.md).
 
@@ -11,6 +11,7 @@ The design is in [`docs/design/`](docs/design/ledger.md).
 | Path | What it is |
 |---|---|
 | `ledger/` | Money in minor units, entries and the hash chain ([`ledger.md` §5.6](docs/design/ledger.md#56-money)) |
+| `schema/` | The SQL files of a cell's database, and the code that applies them ([`ledger.md` §3.4](docs/design/ledger.md#34-applying-the-schema)) |
 | `model/` | An exhaustive check of the flip and rollback version rules in [`migration.md` §7](docs/design/migration.md#7-rolling-a-cell-back). `python3 model/flip.py 9` |
 | `probes/` | One folder per question, with how it was measured and the result |
 | `docs/design/` | The design: the ledger, and the migration from an existing one |
@@ -24,6 +25,16 @@ An earlier prototype of the writer and a consumer was removed. [ADR-0004](docs/a
 make ci
 ```
 
+Most tests of `schema/` need a PostgreSQL 17, from 17.12 on, and an administrator's connection to it. They create databases named `ledger_test_…` and drop them, and they create four roles that stay: `ledger_owner`, `ledger_writer`, `ledger_test_owner` and `ledger_test_writer`. The last two can log in with a known password, so don't use a server that others can reach.
+
+```bash
+export LEDGER_REQUIRE_POSTGRES=1
+export LEDGER_TEST_POSTGRES_DSN='postgres://postgres:<password>@localhost:5432/postgres?sslmode=disable'
+make ci
+```
+
+Without `LEDGER_TEST_POSTGRES_DSN` those tests are skipped. With `LEDGER_REQUIRE_POSTGRES=1` they fail instead.
+
 Tests run one package at a time (`-p 1`), because tests that measure time give false failures in parallel. The probes need a PostgreSQL 17 `bin` directory: see [`probes/README.md`](probes/README.md).
 
 ## Contributing
@@ -32,6 +43,6 @@ See [`CONTRIBUTING.md`](CONTRIBUTING.md) for branches, commits and what a change
 
 ## Build order
 
-The five steps are in [`ledger.md` §4](docs/design/ledger.md#4-the-steps). Step 0, one cell on one PostgreSQL, is next.
+The five steps are in [`ledger.md` §4](docs/design/ledger.md#4-the-steps). Step 0, one cell on one PostgreSQL, is being built.
 
 Out of scope for now: fraud, card stand-in, statements and the migration.

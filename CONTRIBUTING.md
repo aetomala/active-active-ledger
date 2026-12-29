@@ -13,7 +13,7 @@ The design in [`docs/design/`](docs/design/ledger.md) says what to build. If it 
 
 ## Checks
 
-`make ci` runs everything that CI runs. Tests run one package at a time (`-p 1`), because tests that measure time fail falsely in parallel.
+`make ci` runs the checks of the root module. The tests that need PostgreSQL are skipped without one, so set the two variables in the [README](README.md#build-and-test) before you open a pull request. Tests run one package at a time (`-p 1`), because tests that measure time fail falsely in parallel.
 
 ## Changes to the design
 

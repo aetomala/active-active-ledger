@@ -284,7 +284,7 @@ CREATE TABLE outbox (
 **Two roles.** Neither can log in. A deployment creates its own logins and makes them members of one role.
 
 - `ledger_owner` owns the tables and applies the schema (§3.4).
-- `ledger_writer` is the writer. It has the rights below and no others, so it can't change or delete a row in `entries`, `transactions`, `account_changes` or `cell_owners`, and it can't empty any table.
+- `ledger_writer` is the writer. It has the rights below and no others, so it can't change or delete a row in `entries`, `transactions`, `account_changes` or `cell_owners`, and it can't `TRUNCATE` any table. It can delete rows only in `idempotency`, to remove old keys.
 - Grants don't stop the owner or a superuser. The hash chain (§5.6) shows a change they make to `entries`.
 
 ```sql
@@ -302,10 +302,12 @@ GRANT SELECT, INSERT ON outbox TO ledger_writer;
 
 A cell runs on PostgreSQL 17, from 17.12 on. Its database belongs to `ledger_owner` and uses the encoding `UTF8` and the built-in locale `C.UTF-8`, so every copy sorts text the same way, whatever its operating system.
 
+Roles belong to the PostgreSQL server, not to one database. An administrator creates the two roles once for each server, with `schema/roles.sql`, and then creates the database. The tables are in PostgreSQL's own schema `public`.
+
 The schema is a list of numbered SQL files, `0001_initial.sql` first. The program that applies them is part of the ledger. It runs as a member of `ledger_owner`, and does everything in one transaction:
 
 1. Take a lock, so that only one runs at a time.
-2. Check the PostgreSQL version, the encoding, the locale and the two roles. If one is wrong, stop.
+2. Check the PostgreSQL version, the encoding, the locale and the two roles. Both roles must exist, and neither can log in or is a superuser. `ledger_writer` isn't a member of any other role. If one is wrong, stop.
 3. Compare the files with the table below. A file that has changed since it was applied, or a version that the program doesn't know, is an error.
 4. If files are missing in the database, raise the epoch in `cell_fence`, then apply them in order and record each one. A new cell has no fence yet, and no writer can start without one.
 

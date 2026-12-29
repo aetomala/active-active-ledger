@@ -8,7 +8,7 @@ Section numbers are those of [`ledger.md`](../docs/design/ledger.md).
 
 ## Running them
 
-The probes are their own Go module, so the PostgreSQL driver isn't a dependency of the ledger's code. They start throwaway servers from a PostgreSQL 17 `bin` directory:
+The probes are their own Go module, so what only they need doesn't become a dependency of the ledger's code. They start throwaway servers from a PostgreSQL 17 `bin` directory:
 
 ```bash
 cd probes
