@@ -142,6 +142,7 @@ var _ = Describe("SetUp", func() {
 			})
 
 			DescribeTable("ends with PostgreSQL's error, and writes nothing, for a login", func(set, hold, want string) {
+				owner := connectLate(ctx, name)
 				run(ctx, owner, set)
 				run(ctx, admins, "BEGIN")
 				run(ctx, admins, hold)
@@ -152,7 +153,9 @@ var _ = Describe("SetUp", func() {
 				Entry("that only reads", "SET default_transaction_read_only = on", "SELECT 1", "25006"),
 				Entry("with a limit for a lock", "SET lock_timeout = '200ms'", holdBuckets, "55P03"),
 				Entry("with a limit for a statement", "SET statement_timeout = '200ms'", holdBuckets, "57014"),
-				Entry("with a limit for a transaction", "SET transaction_timeout = '1s'", holdBuckets, "25P04"), // Ends the connection
+				// These two also count while the client does nothing, and end the connection.
+				Entry("with a limit for a transaction", "SET transaction_timeout = '1s'", "SELECT 1", "25P04"),
+				Entry("with a limit for a pause", "SET idle_in_transaction_session_timeout = '200ms'", "SELECT 1", "25P03"),
 			)
 
 			It("leaves nothing behind when the second statement fails", func() {

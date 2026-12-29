@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 	"testing/fstest"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -24,7 +25,8 @@ const (
 	held       = "SELECT count(*) FROM pg_locks WHERE locktype = 'advisory' AND database = (SELECT oid FROM pg_database WHERE datname = current_database())"
 
 	// Each of the two lets others read, and not write. It holds the last statement
-	// that can wait, of Apply and of SetUp: a limit has to last until there.
+	// that can wait for a lock, of Apply and of SetUp: the limits of a lock and of
+	// a statement have to last until there.
 	holdVersions = "LOCK schema_migrations IN SHARE MODE"
 	holdBuckets  = "LOCK cell_buckets IN SHARE MODE"
 
@@ -90,6 +92,32 @@ func (c deafConn) Read(b []byte) (int, error) {
 		return 0, net.ErrClosed
 	}
 	return n, err
+}
+
+// lateConn is a network connection that sends a COMMIT 1.5 s late. It is suitable
+// for tests of the limits that also count while the client does nothing. It is
+// safe for concurrent use as far as net.Conn is.
+type lateConn struct {
+	net.Conn // The real connection
+}
+
+// Write sends b, and waits before it if it is a COMMIT. It has the errors of the
+// real connection.
+func (c lateConn) Write(b []byte) (int, error) {
+	if strings.Contains(string(b), "\x0bcommit\x00") { // The whole statement, with its length before it
+		time.Sleep(1500 * time.Millisecond)
+	}
+	return c.Conn.Write(b)
+}
+
+// connectLate is connect for the owner's login, through a lateConn.
+func connectLate(ctx context.Context, name string) *pgx.Conn {
+	GinkgoHelper()
+	cfg := config(ownerLogin, name)
+	cfg.AfterNetConnect = func(_ context.Context, _ *pgconn.Config, c net.Conn) (net.Conn, error) {
+		return lateConn{c}, nil
+	}
+	return open(ctx, cfg)
 }
 
 // settingNames returns the part before " = " of each line.
@@ -393,6 +421,7 @@ var _ = Describe("Apply", func() {
 			DescribeTable("ends with PostgreSQL's error, and upgrades nothing, for a login", func(set, hold, want string) {
 				Expect(apply(ctx, owner, with())).To(Equal(1))
 				run(ctx, admins, setUp)
+				owner := connectLate(ctx, name)
 				run(ctx, owner, set)
 				run(ctx, admins, "BEGIN")
 				run(ctx, admins, hold)
@@ -405,7 +434,9 @@ var _ = Describe("Apply", func() {
 				Entry("that only reads", "SET default_transaction_read_only = on", "SELECT 1", "25006"),
 				Entry("with a limit for a lock", "SET lock_timeout = '200ms'", holdVersions, "55P03"),
 				Entry("with a limit for a statement", "SET statement_timeout = '200ms'", holdVersions, "57014"),
-				Entry("with a limit for a transaction", "SET transaction_timeout = '1s'", holdVersions, "25P04"), // Ends the connection
+				// These two also count while the client does nothing, and end the connection.
+				Entry("with a limit for a transaction", "SET transaction_timeout = '1s'", "SELECT 1", "25P04"),
+				Entry("with a limit for a pause", "SET idle_in_transaction_session_timeout = '200ms'", "SELECT 1", "25P03"),
 			)
 
 			DescribeTable("reports a file that ends the transaction, and doesn't record it", func(sql, sqlstate string) {
