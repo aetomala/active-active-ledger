@@ -29,4 +29,4 @@ The design in [`docs/design/`](docs/design/ledger.md) says what to build. If it 
 ## Code
 
 - Wrap errors with enough context to identify the operation.
-- Define interfaces where they are used.
+- Define interfaces where they are used. The exception is `internal/observability/`, which all components share.
