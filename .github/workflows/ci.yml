@@ -20,6 +20,21 @@ jobs:
       fail-fast: false
       matrix:
         go: ["1.26.x", "1.27.x"]
+    services:
+      postgres:
+        image: postgres:17.12
+        env:
+          POSTGRES_PASSWORD: ci
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      LEDGER_REQUIRE_POSTGRES: "1"
+      LEDGER_TEST_POSTGRES_DSN: postgres://postgres:ci@localhost:5432/postgres?sslmode=disable
     steps:
       - uses: actions/checkout@v7
 
@@ -29,7 +44,9 @@ jobs:
           go-version: ${{ matrix.go }}
           check-latest: true
           cache: true
-          cache-dependency-path: probes/go.sum # the root module has no dependencies yet
+          cache-dependency-path: |
+            go.sum
+            probes/go.sum
 
       - name: Vet
         run: make lint
