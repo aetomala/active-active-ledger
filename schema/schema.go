@@ -166,8 +166,9 @@ func (s server) check() error {
 // has a wrong name, commits, or succeeds after it ended the transaction. If a
 // file commits and then fails, the error wraps PostgreSQL's too. Any other error
 // comes from PostgreSQL or the connection, and is wrapped with the step that
-// failed. If the connection ends while a file runs, a commit in that file can go
-// unseen. The count is 0 with every error.
+// failed. If Apply can't check what a file did, for example because the
+// connection or the context ends first, a commit in that file can go unseen. The
+// count is 0 with every error.
 //
 // After an error from the commit the outcome is unknown. Call Apply again then.
 // It is idempotent — it compares first, applies only what is missing, and
