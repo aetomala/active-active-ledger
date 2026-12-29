@@ -436,7 +436,7 @@ txnID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(tenant+"/"+payer+"/"+key))
 
 For a request that moves no money, the account it is about takes the payer's place.
 
-**The request hash** covers the parsed fields, not the bytes that arrived, so fields in another order don't look like another request. It is SHA-256 over the request type, `from_account`, `to_account`, `amount_minor` and `currency`, encoded as in §5.6.
+**The request hash** covers the parsed fields, not the bytes that arrived, so fields in another order don't look like another request. It is SHA-256 over the request type, `from_account`, `to_account`, `amount_minor` and `currency`, encoded as in §5.6. The type is the text `transfer`, and an account is a text in decimal. Every other request type has its own text and its own list of fields.
 
 | What happened before the retry | What the retry gets |
 |---|---|
@@ -464,7 +464,7 @@ The writer gathers up to 50 items or 5 ms, whichever comes first, and commits th
 1. Read the fence and compare the epoch.
 2. Read every key, and every account. For a key without a row, look for its `txn_id` in `transactions`.
 3. Decide each item in memory, in order. A decline writes only its key row.
-4. Assign `seq`, `account_seq`, `outbox_seq` and `tenant_seq`, and compute the hash chain. Only items that post get numbers.
+4. Assign `seq`, `account_seq`, `outbox_seq` and `tenant_seq`, and compute the hash chain. Only items that post get numbers. The payer's entry comes before the payee's.
 5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet, and check that every row was written.
 6. Commit, and wait for one confirming copy (from step 1).
 
@@ -535,25 +535,31 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right a
 
 ### 5.6 Money
 
-Amounts are integers in the currency's minor unit, never floats. The number of decimals comes from the currency (JPY 0, USD 2, BHD 3). Adding two currencies is an error. Splitting an amount gives parts that add up exactly (`ledger.Allocate`).
+Amounts are integers in the currency's minor unit, never floats. The number of decimals comes from a fixed list in the code: JPY 0, USD 2, BHD 3. An account can't have a currency that isn't in the list. Once a currency has a posting, its decimals never change, because they give every stored amount its meaning. Adding two currencies is an error, and so is a sum that doesn't fit into 64 bits. Splitting an amount gives parts that add up exactly (`ledger.Allocate`): the remainder goes to the first parts, one minor unit each. Fewer than one part is an error.
 
 **The hash chain.** Each entry's `hash` is SHA-256 over these fields, in this order. The format can't change once the first hash is archived.
 
 | # | Fields | Encoding |
 |---|---|---|
 | 1 | `prev_hash` | 32 bytes. The first entry of a cell uses 32 zero bytes |
-| 2 | `cell_id` | Text |
+| 2 | `cell_id` | Text: the cell's number in decimal, without leading zeros |
 | 3 | `seq`, `account_seq` | Integer |
 | 4 | `txn_id`, then `account_id` | Text: the UUID in lower case with hyphens, the account in decimal |
 | 5 | `amount_minor` | Integer |
 | 6 | `currency` | Text |
 | 7 | `balance_after` | Integer |
-| 8 | `kind`, `reverses` | Text. No reversal is an empty text |
-| 9 | `posted_at` | Integer: microseconds since 1970, UTC |
+| 8 | `kind`, `reverses` | Text. `reverses` is written like `txn_id`, and `NULL` is an empty text |
+| 9 | `posted_at` | Integer: microseconds since 1970, UTC. A finer time is cut, not rounded, before it is hashed and stored |
 | 10 | `epoch` | Integer |
 | 11 | `actor`, `channel`, `request_id`, `reason_code`, `policy_version` | Text |
 
 An **integer** is 8 bytes, big-endian, two's complement. A **text** is its length in bytes as an integer, then its UTF-8 bytes. `ledger.Entry` in the code has no `balance_after` yet, so its hash doesn't match this table.
+
+At step 0 `kind` is always `posting`, in `entries` and in `transactions`. A later step adds its own kinds.
+
+The hash has no version. If a later step needs another field, the new format starts at a recorded `seq` in each cell, and older entries keep this one.
+
+The chain covers entries only. It doesn't show a change to an account's bank or customer (§15).
 
 ---
 
@@ -980,7 +986,7 @@ An independent review found these. Don't build a later step from the text above 
 | 2 | §10 | After an outbox row is pruned, its event can't be found again | Keep a small index row for 90 days, then in the archive |
 | 2 | §6.7, §6.8, §11 | Cells don't go home after a failover, and one spare server can't rebuild 64 cells | A handoff once the home copy is fit. Size the spares |
 | 2 | §3.3, §8, §15 | When old entries leave, daily totals and `UNIQUE (account_id, account_seq)` no longer cover them | An opening balance for each account. Partitions can be added then: attaching 1 million rows took under 0.1 s |
-| 2 | §3.3 | `account_changes` isn't in a hash chain | Decide with the reconciliation checks |
+| 2 | §3.3 | `account_changes` isn't in a hash chain, and it doesn't record an account's bank and customer. No check shows a change to either | A hash chain over it that covers both. Design it with the reconciliation checks |
 | 2 | §3.1 | Moving a bucket to another cell isn't designed | It isn't needed for launch. The number format is, and it is fixed |
 | 3 | §4 | The local replica has no rules, so "nothing in the takeover changes" is wrong | Say who promotes it and how it catches up. It never confirms |
 | Migration | [`migration.md`](migration.md) | See its §13 | |
