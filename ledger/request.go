@@ -15,8 +15,8 @@ const TypeTransfer = "transfer"
 // bank, the payer's account and the client's key, as docs/design/ledger.md §5.2
 // defines it. The same three values always give the same ID, so a retry finds
 // the first transaction. For a request that moves no money, payer is the account
-// that it is about. The formula never changes, and neither does a bank's name:
-// another tenant gives another ID.
+// that it is about. The formula never changes. A bank's name must not change
+// either, because another tenant gives another ID.
 func TxnID(tenant string, payer int64, key uuid.UUID) uuid.UUID {
 	account := strconv.FormatInt(payer, 10)
 	return uuid.NewSHA1(uuid.NameSpaceOID, []byte(tenant+"/"+account+"/"+key.String()))

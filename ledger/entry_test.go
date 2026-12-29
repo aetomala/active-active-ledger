@@ -21,7 +21,8 @@ const (
 	payeeHash  = "a9f2a1bded64afbd3318e9c01710e8f463c5a1e7a4717274bbb1733b32b654cc"
 	fullHash   = "75063b725c888837ef799dd6d87944c5cabad009c40b162f72741e95fc646abc"
 	wideHash   = "dd52226af2e624f8162d27d73c1c19214102a75941de0c099e6637a6864d8d94"
-	everyHash  = "caa08aa91d7e252dd09cdfeb108f58bdf62fe189fcdbe6c6ddf4f72ce8378dd2"
+	everyHash  = "c4d970912965ef1708d901bda090cb7706e50f7e62fb418e09182145aa565770"
+	year2300   = "5777847e5a56d25f4de03bfec3b84ce36fbfeeea728438ed527b28f19794e488"
 	cell5Hash  = "77f008e7e611ffe6d8b496826b812b5181da76c9ccd7a20b36b2cd1435968a38"
 	postingID  = "34b41d2e-e7e2-5bd7-8714-afb64f67e02a"
 	reversalID = "f43489d1-1d16-59b3-88e5-2b777eaf42da"
@@ -34,14 +35,15 @@ func text(hash [32]byte) string {
 	return hex.EncodeToString(hash[:])
 }
 
-// every returns each ASCII character except zero, three times, and then a letter
-// with a separate accent. PostgreSQL stores all of it.
+// every returns each ASCII character except zero, 600 times, and then a letter
+// with a separate accent. That is 76,203 bytes, so a length cut to 16 bits shows.
+// PostgreSQL stores all of it.
 func every() string {
 	ascii := make([]byte, 0, 127)
 	for c := byte(1); c < 128; c++ {
 		ascii = append(ascii, c)
 	}
-	return strings.Repeat(string(ascii), 3) + "e\u0308"
+	return strings.Repeat(string(ascii), 600) + "e\u0308"
 }
 
 // ===== Tests =====
@@ -146,6 +148,11 @@ var _ = Describe("Entry", func() {
 		It("cuts a finer time to microseconds, and doesn't round it", func() {
 			full.PostedAt = full.PostedAt.Add(999 * time.Nanosecond)
 			Expect(text(full.Hash())).To(Equal(fullHash))
+		})
+
+		It("gives a time that nanoseconds can't count its written-out hash", func() {
+			payer.PostedAt = time.Date(2300, time.January, 1, 0, 0, 0, 0, time.UTC) // 64 bits of nanoseconds end in 2262
+			Expect(text(payer.Hash())).To(Equal(year2300))
 		})
 
 		It("gives the same hash in another time zone", func() {

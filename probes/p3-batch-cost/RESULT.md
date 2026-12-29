@@ -27,7 +27,7 @@ The design allows a posting p99 of ~50 ms. In the first 300 batches, with a cold
 - The writer and the primary share a machine. A real network adds a round trip 12 times: about 2 ms at 0.15 ms each.
 - The tables start empty, apart from the accounts. Months of history make the indexes larger than memory.
 - There is no reverse-sync slot, no relay reading the outbox and no display reads.
-- It is a test schema. The design doesn't fix one yet.
+- It is a test schema. The design didn't fix one when this ran.
 - The hash is an older one: `entry.go` and `money.go` in this folder are the code that ran. The ledger's own hash also covers `balance_after`, and that wasn't measured.
 
 **What makes them too bad:** three servers share one disk and two cores.

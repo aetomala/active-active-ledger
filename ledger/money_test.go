@@ -72,6 +72,8 @@ var _ = Describe("Money", func() {
 			},
 			Entry("that isn't in the list", "XYZ"),
 			Entry("in lowercase", "usd"),
+			Entry("in lowercase, without decimals", "jpy"),
+			Entry("in lowercase, with three decimals", "bhd"),
 			Entry("that is empty", ""),
 			Entry("with a space after it", "USD "), // CHAR(3) would drop the space, and the hash would keep it
 			Entry("with a space before it", " USD"),
@@ -93,11 +95,18 @@ var _ = Describe("Money", func() {
 			Expect(known).To(Equal([]string{"BHD", "JPY", "USD"}))
 		})
 
-		It("refuses to add two currencies", func() {
-			sum, err := usd(1).Add(ledger.Money{Minor: 1, Currency: "JPY"})
-			Expect(err).To(MatchError(ledger.ErrCurrencyMismatch))
-			Expect(sum).To(BeZero())
-		})
+		DescribeTable("refuses to add two currencies",
+			func(a, b string) {
+				sum, err := ledger.Money{Minor: 1, Currency: a}.Add(ledger.Money{Minor: 1, Currency: b})
+				Expect(err).To(MatchError(ledger.ErrCurrencyMismatch))
+				Expect(sum).To(BeZero())
+			},
+			Entry("dollars and yen", "USD", "JPY"),
+			Entry("yen and dollars", "JPY", "USD"),
+			Entry("dollars and dinars", "USD", "BHD"),
+			Entry("dollars and no currency", "USD", ""),
+			Entry("no currency and dollars", "", "USD"),
+		)
 
 		DescribeTable("refuses a sum that is",
 			func(a, b int64) {
@@ -136,7 +145,11 @@ var _ = Describe("Money", func() {
 
 		DescribeTable("loses nothing when it splits",
 			func(total int64) {
+				counts := []int{1_000, 100_000} // At the limits, the remainders need more than 8 and 16 bits
 				for n := 1; n <= 100; n++ {
+					counts = append(counts, n)
+				}
+				for _, n := range counts {
 					parts, err := ledger.Allocate(usd(total), n)
 					Expect(err).NotTo(HaveOccurred())
 					Expect(parts).To(HaveLen(n))
