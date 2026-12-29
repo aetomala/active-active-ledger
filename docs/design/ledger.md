@@ -322,6 +322,8 @@ CREATE TABLE schema_migrations (
 GRANT SELECT ON schema_migrations TO ledger_writer;
 ```
 
+**A cell's first rows.** The same program writes them once, as a member of `ledger_owner`: the fence with the cell's number in decimal, without leading zeros, and epoch 0, and the buckets that the cell holds, its own included. If the same rows are there, it does nothing. Other rows are an error.
+
 Raising the epoch stops a writer that is still running: the upgrade waits for its open batch, and its next batch reads the new epoch (§5.4). An upgrade isn't an owner, so it adds no row to `cell_owners`.
 
 A file never changes after it was merged. There is no way back to an older schema: a mistake is corrected by the next file.
@@ -408,15 +410,18 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 |---|---|
 | `201` | Posted. A retry with the same key gets the same body with `200` |
 | `202` | Accepted: the payer is debited, and the payee's cell will answer (§7). From step 2 |
+| `400` | The request can't be read or breaks a limit. Nothing is stored, and the key can be used again |
 | `422` | Declined, or the key was used before with a different request. Final for this key, for 30 days |
 | `421` | This writer doesn't own the account. The gateway refreshes its map and retries |
 | `503` | Try again with the **same** key. The outcome may be unknown |
 
-"The same body" means the same JSON value. The order of its fields can differ.
+"The same body" means the same JSON value. The order of its fields can differ. The body of `201` has `transaction_id`, `from_account`, `to_account`, `amount_minor`, `currency` and `posted_at`, a text in UTC with six decimals. It has no balance, because it must be possible to build it again after 30 days (§5.2). The body of `422` is `{"error": "<reason>"}`, with the first reason that applies: `payer_not_found`, `key_reused`, `payee_not_found`, `payer_not_open`, `payee_not_open`, `currency_mismatch`, `insufficient_funds`, `balance_limit`. An account of another bank or customer counts as not found.
+
+**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
 
 `GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
 
-**Who is asking.** The bank and the customer come from the verified token, never from the body. The writer refuses a transfer if the payer's account isn't theirs, or if either account belongs to another bank (R15).
+**Who is asking.** The bank and the customer come from the verified token, never from the body. The writer refuses a transfer if the payer's account isn't theirs, or if either account belongs to another bank (R15). That holds for a repeat too, before it gets the stored answer. A request without a customer can debit only the bank's own accounts, and no other request can.
 
 **Accounts** are batch items too, with a key like any other request. An item opens an account in a given bucket, or changes its status or its overdraft. Each writes a row to `account_changes`. A closed account has a balance of zero, and a frozen or closed one takes no postings.
 
@@ -450,11 +455,11 @@ For a request that moves no money, the account it is about takes the payer's pla
 
 There is no "in progress" state to get stuck in, because the key and the money commit together (R4).
 
-**A key is good for 30 days.** After that a client must not send it again. If one does:
+**A key is good for 30 days,** which is 720 hours by the database's clock. After that a client must not send it again. With another payer it is then a new payment, because the ID contains the payer. With the same payer:
 
 | The first request was | The late retry gets |
 |---|---|
-| Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422` |
+| Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422`. It writes nothing |
 | Declined | A new decision. The decline is gone, so the payment can go through |
 
 ### 5.3 The batch
@@ -465,7 +470,7 @@ The writer gathers up to 50 items or 5 ms, whichever comes first, and commits th
 2. Read every key, and every account. For a key without a row, look for its `txn_id` in `transactions`.
 3. Decide each item in memory, in order. A decline writes only its key row.
 4. Assign `seq`, `account_seq`, `outbox_seq` and `tenant_seq`, and compute the hash chain. Only items that post get numbers. The payer's entry comes before the payee's.
-5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet, and check that every row was written.
+5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet. A counter only goes up, and an account changes only if its balance and `account_seq` are still those of step 2. Check that every row was written: a missing one stops the writer, like a constraint.
 6. Commit, and wait for one confirming copy (from step 1).
 
 Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance. The isolation level is `READ COMMITTED`, which is enough because only one writer passes the fence. The writer keeps the counters and the chain head in memory. It reads them once after it has raised the fence, and again after §5.5.
@@ -476,11 +481,16 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 |---|---|
 | `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
 | Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
-| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits |
+| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch resets the count |
+| Any other error | Stops, like any other constraint. A text that PostgreSQL can't store never gets here, because it is checked before the queue (§5.1) |
 
-**Limits.** A request waits at most 1 s for its batch. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
+**Limits.** A request waits at most 1 s for its batch, and then leaves the queue with `503`. All statements of a batch together have 2 s. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
 
-**Pruning** is a batch item as well (R2): up to 1,000 old key rows at a time, when the queue is short.
+**Pruning** is a batch item as well (R2), alone in its batch: up to 1,000 old key rows at a time, when the queue is empty. After a full 1,000 it runs again, otherwise once a minute. If it fails, that doesn't count toward the three. It needs an index, or it reads every key:
+
+```sql
+CREATE INDEX idempotency_created_at ON idempotency (created_at);
+```
 
 **Measured** ([P-3](../../probes/p3-batch-cost/RESULT.md), one machine, a test schema, nearly empty tables): 2,430 postings/s at p99, and a posting p99 of 17.5 ms at 235/s, the busiest cell expected. On an earlier version of the schema in §3.3, a reviewer got only 540/s at p99 while the tables were still filling, and 2,000–3,900/s after that. Plan with ~1,000/s until this has run with real history and a real network.
 
@@ -488,13 +498,13 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 
 ```sql
 -- First statement of every batch. A different epoch means: stop, write nothing.
-SELECT epoch, pg_current_xact_id(), pg_backend_pid()
+SELECT epoch, pg_current_xact_id(), pg_backend_pid(), now()
 FROM cell_fence WHERE cell_id = $1 FOR SHARE;
 ```
 
 `FOR SHARE` conflicts with the new owner's `UPDATE`. So an old batch commits before the raise, where the new owner finds it, or it reads the new epoch and stops. In [P-2](../../probes/p2-fence/RESULT.md) no old batch landed after the raise in 3,000 takeovers. Without `FOR SHARE`, 2,078 did.
 
-**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch:
+**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
 
 ```sql
 -- Step 0, one transaction. From step 1 the epoch comes from the lease (§6.3).
@@ -503,6 +513,8 @@ INSERT INTO cell_owners (epoch, location) VALUES ($2, $3);  -- $2: the epoch jus
 ```
 
 Two old writers can't take turns: a writer that finds a higher epoch exits, and only a start or a schema upgrade (§3.4) raises it. Step 1 begins with generation 1 (§6.3), so its epochs are higher than any that step 0 used.
+
+`now()` is the time of the batch. It is `posted_at` in the entries, the answers and the events, and `created_at` in the other tables. If the server's clock goes back, so does this time. `seq` gives the order.
 
 The fence lives in each copy, so it stops old **writers**, not old **primaries**. §6 deals with those.
 
@@ -532,6 +544,11 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right a
 | Connection settings | One set for each connection, with one address and `sslmode=verify-full` | The refused second dial below counts for one connection. With shared settings the pool could never connect again |
 | `enable_seqscan` | `off` | A new cell has no statistics yet, so PostgreSQL reads whole tables. In one test a batch's statements took 17–19 ms, and 3–4 ms with this |
 | Second dial | Refused | By default the Go driver sends a cancel request when a `COMMIT` times out. That ends the wait for the copy and shows a row that no other copy has (seen in P-5) |
+| `role` | `ledger_writer` | The writer never has more rights than §3.3 gives it |
+| `synchronous_commit` | `on` | A login with another value could lose a confirmed posting in a crash |
+| `client_encoding`, `search_path`, `TimeZone` | `UTF8`, `public`, `UTC` | With another encoding, other text is stored than was hashed |
+| `lock_timeout`, `transaction_timeout`, `idle_session_timeout` | 0 | The limits are the ones in this table |
+| `session_replication_role` | Must be `origin`, checked at the start | Any other value turns foreign keys off, and the writer may not set it |
 
 ### 5.6 Money
 
@@ -853,6 +870,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 - The log is Kafka-compatible with one partition per cell. From step 3, each serving provider has its own log, and consumers read both.
 - `outbox_seq` has no gaps, so a consumer notices a missing event at the next one and asks the cell for it. It doesn't have to know which location failed.
 - `event_id` is UUIDv5 of `txn_id` with `cell + ":" + kind`. A cross-cell transfer makes an event in each cell, so `txn_id` alone would make one look like a copy of the other.
+- A posting has the kind `posting.committed`. Its payload is a JSON object with `currency`, `posted_at` and `entries`: for each entry of this cell `seq`, `account_id`, `account_seq`, `amount_minor` and `balance_after`. Fields can be added later, never renamed or removed. It has the balances of both sides, so it never goes to a customer as it is.
 - Delivery is at least once. A consumer makes its effect idempotent by `event_id`.
 
 `consumers.md` will hold the full contract.
