@@ -2,7 +2,7 @@
 
 A bank ledger that grows from one database into one that takes writes in two cloud providers, while each account still has exactly one writer.
 
-**Status:** step 0 is being built. The schema of a cell exists, and the code that applies it. So do amounts, entries and their hashes. The writer and the API don't exist yet.
+**Status:** step 0 is being built. The schema of a cell exists, and the code that applies it and writes a new cell's first rows. So do amounts, entries and their hashes. The writer and the API don't exist yet.
 
 The design is in [`docs/design/`](docs/design/ledger.md).
 
@@ -11,7 +11,8 @@ The design is in [`docs/design/`](docs/design/ledger.md).
 | Path | What it is |
 |---|---|
 | `ledger/` | Money in minor units, entries and their hash chain ([`ledger.md` §5.6](docs/design/ledger.md#56-money)), transaction IDs and request hashes ([§5.2](docs/design/ledger.md#52-one-key-one-result)) |
-| `schema/` | The SQL files of a cell's database, and the code that applies them ([`ledger.md` §3.4](docs/design/ledger.md#34-applying-the-schema)) |
+| `schema/` | The SQL files of a cell's database, and the code that applies them and writes a new cell's first rows ([`ledger.md` §3.4](docs/design/ledger.md#34-applying-the-schema)) |
+| `internal/observability/` | The interfaces for logs, metrics and traces, types that do nothing, and a logger on top of `log/slog` |
 | `model/` | An exhaustive check of the flip and rollback version rules in [`migration.md` §7](docs/design/migration.md#7-rolling-a-cell-back). `python3 model/flip.py 9` |
 | `probes/` | One folder per question, with how it was measured and the result |
 | `docs/design/` | The design: the ledger, and the migration from an existing one |

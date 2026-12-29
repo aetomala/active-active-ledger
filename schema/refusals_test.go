@@ -56,7 +56,7 @@ var valid = map[string]map[string]string{
 		"channel": "'c'", "request_id": "'r'", "prev_hash": hash, "hash": hash},
 	"outbox": {"outbox_seq": "2", "event_id": id2, "tenant": "'bank-x'", "tenant_seq": "2", "kind": "'posted'", "txn_id": id1,
 		"payload": "'{}'", "epoch": "1"},
-	"schema_migrations": {"version": "2", "name": "'0002_more'", "sha256": hash},
+	"schema_migrations": {"version": "3", "name": "'0003_more'", "sha256": hash},
 }
 
 // row returns an INSERT of the valid row of table. In changes, each column name
@@ -196,6 +196,23 @@ UNION ALL
 SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i JOIN pg_class c ON c.oid = i.indrelid
 WHERE c.relnamespace = 'public'::regnamespace AND NOT EXISTS (SELECT 1 FROM pg_constraint WHERE conindid = i.indexrelid AND contype IN ('p', 'u', 'x'))`
 
+	// Things that change what a statement does or what a crash leaves, and that the
+	// design doesn't have: triggers, also PostgreSQL's own when they are switched
+	// off, rules, row security, tables that aren't written to the log, and other
+	// kinds of relations than tables and indexes.
+	surprises = `
+SELECT 'trigger ' || tgname FROM pg_trigger t JOIN pg_class c ON c.oid = t.tgrelid
+WHERE c.relnamespace = 'public'::regnamespace AND NOT (tgisinternal AND tgenabled = 'O')
+UNION ALL
+SELECT 'rule ' || rulename FROM pg_rewrite w JOIN pg_class c ON c.oid = w.ev_class
+WHERE c.relnamespace = 'public'::regnamespace
+UNION ALL
+SELECT 'row security ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relrowsecurity
+UNION ALL
+SELECT 'not logged ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relpersistence <> 'p'
+UNION ALL
+SELECT 'relation ' || relname FROM pg_class WHERE relnamespace = 'public'::regnamespace AND relkind NOT IN ('r', 'i')`
+
 	// Every right on a table or a column that somebody other than the owner has.
 	rightsOf = `
 SELECT r.relname || ' ' || x.privilege_type || r.attname ||
@@ -221,7 +238,7 @@ var _ = Describe("Tables", func() {
 	BeforeEach(func() {
 		ctx, cancel = context.WithTimeout(context.Background(), waitLimit)
 		name := newDatabase(ctx, database)
-		Expect(Apply(ctx, connect(ctx, ownerLogin, name))).To(Equal(1))
+		Expect(Apply(ctx, connect(ctx, ownerLogin, name))).To(Equal(2))
 		admins, writer = connect(ctx, "", name), connect(ctx, writeLogin, name)
 		run(ctx, admins, base)
 	})
@@ -271,7 +288,25 @@ var _ = Describe("Tables", func() {
 				`schema_migrations: schema_migrations_sha256_check CHECK ((octet_length(sha256) = 32))`,
 				`schema_migrations: schema_migrations_pkey PRIMARY KEY (version)`,
 				`CREATE UNIQUE INDEX cell_fence_one_row ON public.cell_fence USING btree ((true))`,
+				`CREATE INDEX idempotency_created_at ON public.idempotency USING btree (created_at)`,
 			))
+		})
+
+		It("have no trigger, no rule, no row security and no table that a crash empties", func() {
+			Expect(list(ctx, admins, surprises)).To(BeEmpty())
+
+			// The query finds each of them.
+			run(ctx, admins, `
+				CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NULL; END';
+				CREATE TRIGGER t BEFORE INSERT ON outbox FOR EACH ROW EXECUTE FUNCTION f();
+				CREATE RULE r AS ON DELETE TO entries DO INSTEAD NOTHING;
+				ALTER TABLE accounts ENABLE ROW LEVEL SECURITY;
+				ALTER TABLE outbox SET UNLOGGED;
+				CREATE VIEW v AS SELECT 1 AS a`)
+			Expect(list(ctx, admins, surprises)).To(ConsistOf("trigger t", "rule r", "rule _RETURN", "row security accounts",
+				"not logged outbox", "not logged outbox_pkey", "not logged outbox_tenant_tenant_seq_key", "relation v"))
+			run(ctx, admins, "ALTER TABLE cell_buckets DISABLE TRIGGER ALL")
+			Expect(list(ctx, admins, surprises)).To(ContainElement(HavePrefix("trigger RI_ConstraintTrigger")))
 		})
 
 		It("give exactly these rights", func() {
@@ -299,7 +334,7 @@ var _ = Describe("Tables", func() {
 		DescribeTable("let the writer", func(sql string) {
 			run(ctx, writer, sql)
 		},
-			Entry("read the fence and hold it", "SELECT epoch, pg_current_xact_id(), pg_backend_pid() FROM cell_fence WHERE cell_id = '17' FOR SHARE"),
+			Entry("read the fence and hold it", "SELECT epoch, pg_current_xact_id(), pg_backend_pid(), now() FROM cell_fence WHERE cell_id = '17' FOR SHARE"),
 			Entry("raise the epoch", "UPDATE cell_fence SET epoch = epoch + 1 WHERE cell_id = '17'"),
 			Entry("record an owner", row("cell_owners")),
 			Entry("insert and raise counters in one statement", `INSERT INTO cell_counters

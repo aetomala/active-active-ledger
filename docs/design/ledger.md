@@ -307,7 +307,7 @@ Roles belong to the PostgreSQL server, not to one database. An administrator cre
 The schema is a list of numbered SQL files, `0001_initial.sql` first. The program that applies them is part of the ledger. It runs as a member of `ledger_owner`, and does everything in one transaction:
 
 1. Take a lock, so that only one runs at a time.
-2. Check the PostgreSQL version, the encoding, the locale and the two roles. Both roles must exist, and neither can log in or is a superuser. `ledger_writer` isn't a member of any other role. If one is wrong, stop.
+2. Check the PostgreSQL version, the encoding, the locale, the two roles and `session_replication_role`. Both roles must exist, and neither can log in or is a superuser. `ledger_writer` isn't a member of any other role. `session_replication_role` is `origin`, because foreign keys are off with `replica`. If one is wrong, stop.
 3. Compare the files with the table below. A file that has changed since it was applied, or a version that the program doesn't know, is an error.
 4. If files are missing in the database, raise the epoch in `cell_fence`, then apply them in order and record each one. A new cell has no fence yet, and no writer can start without one.
 
@@ -548,7 +548,7 @@ In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right a
 | `synchronous_commit` | `on` | A login with another value could lose a confirmed posting in a crash |
 | `client_encoding`, `search_path`, `TimeZone` | `UTF8`, `public`, `UTC` | With another encoding, other text is stored than was hashed |
 | `lock_timeout`, `transaction_timeout`, `idle_session_timeout` | 0 | The limits are the ones in this table |
-| `session_replication_role` | Must be `origin`, checked at the start | Any other value turns foreign keys off, and the writer may not set it |
+| `session_replication_role` | Must be `origin`, checked at the start | `replica` turns foreign keys off, and the writer may not set it |
 
 ### 5.6 Money
 
