@@ -2,63 +2,85 @@ package ledger
 
 import (
 	"crypto/sha256"
-	"encoding/binary"
+	"strconv"
 	"time"
+
+	"github.com/google/uuid"
 )
 
-// Entry is one side of a double-entry posting. Corrections are new reversing
-// entries; nothing is ever updated or deleted.
+// KindPosting is the kind of every entry and every transaction that a transfer
+// makes. It is stored and hashed, so its text never changes.
+const KindPosting = "posting"
+
+// Entry is one side of a posting: a row of the table entries, with the number of
+// the cell that it belongs to. It is suitable for computing the hash of a new
+// row, and for checking the hash of a stored one. An entry is never changed or
+// deleted once it is stored — a correction is a new entry. It is a plain value
+// without shared state, so copies are safe for concurrent use.
 type Entry struct {
-	CellID     string
-	Seq        uint64 // per-cell, gap-free, assigned by the single writer
-	AccountSeq uint64 // per-account order
-	TxnID      string // deterministic (ledger.md §5.2)
-	AccountID  string
-	Amount     Money  // signed: debit < 0, credit > 0
-	Kind       string // posting, reversal, sweep, migration, cutoff (a zero-amount statement marker, with no parent transaction)
-	Reverses   string // TxnID of the original for a reversal, else empty
-	PostedAt   time.Time
-	Epoch      uint64 // fencing token of the owner that wrote it
+	// ===== Chain =====
+	PrevHash [sha256.Size]byte // The hash of the entry before it. Zeros for the first entry of a cell.
 
-	// Who and why. Hashed too, so the audit fields can't change
-	// without breaking the chain.
-	Actor, Channel, RequestID, ReasonCode, PolicyVersion string
+	// ===== Identity =====
+	Cell       int       // The cell's number, 0 to 63
+	Seq        int64     // Its number in the cell, without gaps
+	AccountSeq int64     // Its number in the account
+	TxnID      uuid.UUID // The transaction, as TxnID returns it
+	AccountID  int64     // The account that the money leaves or reaches
 
-	PrevHash [32]byte
+	// ===== Money =====
+	Amount       Money // Below zero for a debit, above zero for a credit
+	BalanceAfter int64 // The account's balance after this entry, in the same currency
+
+	// ===== Meaning =====
+	Kind     string        // KindPosting
+	Reverses uuid.NullUUID // The transaction that this one reverses. Not valid: none.
+
+	// ===== Origin =====
+	PostedAt time.Time // When the writer posted it. Hash cuts it to microseconds.
+	Epoch    int64     // The epoch of the writer that posted it
+
+	// ===== Audit =====
+	Actor         string // Who asked for it
+	Channel       string // Where the request came in
+	RequestID     string // The request, for finding it in logs
+	ReasonCode    string // Why. Empty if nobody gave a reason.
+	PolicyVersion string // The rules that allowed it. Empty if none applied.
 }
 
-// Hash chains an entry to its predecessor and covers every field of the row.
-// Fields are length-prefixed so no two different entries encode to the same
-// bytes. Each provider's replica recomputes this independently; equal heads at
-// a checkpoint prove equal history.
-func (e Entry) Hash() [32]byte {
-	h := sha256.New()
-	h.Write(e.PrevHash[:])
-	var n [8]byte
-	put := func(s string) {
-		binary.BigEndian.PutUint64(n[:], uint64(len(s)))
-		h.Write(n[:])
-		h.Write([]byte(s))
+// Hash returns the SHA-256 of all fields of e, PrevHash included, in the order
+// and encoding of docs/design/ledger.md §5.6. The format never changes, because
+// stored hashes must stay valid. PostedAt is cut to microseconds, not rounded,
+// and its time zone doesn't matter. The row has to be stored with the same cut
+// time, or its hash can't be computed again. Hash doesn't check the values: it
+// also hashes an entry that the database would refuse.
+func (e Entry) Hash() [sha256.Size]byte {
+	// ===== STEP 1: Write the Missing Reversal as an Empty Text =====
+	reverses := ""
+	if e.Reverses.Valid {
+		reverses = e.Reverses.UUID.String()
 	}
-	putU := func(v uint64) {
-		binary.BigEndian.PutUint64(n[:], v)
-		h.Write(n[:])
-	}
-	put(e.CellID)
-	putU(e.Seq)
-	putU(e.AccountSeq)
-	put(e.TxnID)
-	put(e.AccountID)
-	putU(uint64(e.Amount.Minor))
-	put(e.Amount.Currency)
-	put(e.Kind)
-	put(e.Reverses)
-	putU(uint64(e.PostedAt.UTC().UnixMicro()))
-	putU(e.Epoch)
-	for _, f := range []string{e.Actor, e.Channel, e.RequestID, e.ReasonCode, e.PolicyVersion} {
-		put(f)
-	}
-	var out [32]byte
-	copy(out[:], h.Sum(nil))
-	return out
+
+	// ===== STEP 2: Encode the Fields in Their Fixed Order =====
+	b := encoder(e.PrevHash[:])
+	b.text(strconv.Itoa(e.Cell))
+	b.integer(e.Seq)
+	b.integer(e.AccountSeq)
+	b.text(e.TxnID.String())
+	b.text(strconv.FormatInt(e.AccountID, 10))
+	b.integer(e.Amount.Minor)
+	b.text(e.Amount.Currency)
+	b.integer(e.BalanceAfter)
+	b.text(e.Kind)
+	b.text(reverses)
+	b.integer(e.PostedAt.UnixMicro())
+	b.integer(e.Epoch)
+	b.text(e.Actor)
+	b.text(e.Channel)
+	b.text(e.RequestID)
+	b.text(e.ReasonCode)
+	b.text(e.PolicyVersion)
+
+	// ===== STEP 3: Hash =====
+	return sha256.Sum256(b)
 }

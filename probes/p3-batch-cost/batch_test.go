@@ -15,7 +15,6 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
-	"github.com/aetomala/active-active-ledger/ledger"
 	"github.com/aetomala/active-active-ledger/probes/pgtest"
 )
 
@@ -133,8 +132,8 @@ func (w *writer) post(ctx context.Context, items []posting) (cost, error) {
 			a.balance += leg.amt
 			a.seq++
 			seq++
-			e := ledger.Entry{CellID: "17", Seq: uint64(seq), AccountSeq: uint64(a.seq), TxnID: fmt.Sprintf("%x", keys[i]),
-				AccountID: fmt.Sprint(leg.acc), Amount: ledger.Money{Minor: leg.amt, Currency: "USD"}, Kind: "posting",
+			e := Entry{CellID: "17", Seq: uint64(seq), AccountSeq: uint64(a.seq), TxnID: fmt.Sprintf("%x", keys[i]),
+				AccountID: fmt.Sprint(leg.acc), Amount: Money{Minor: leg.amt, Currency: "USD"}, Kind: "posting",
 				PostedAt: now, Epoch: 42, Actor: "customer", Channel: "mobile", RequestID: fmt.Sprintf("%x", keys[i]), PrevHash: head}
 			prev := head
 			head = e.Hash()
