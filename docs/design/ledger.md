@@ -417,7 +417,7 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 
 "The same body" means the same JSON value. The order of its fields can differ. The body of `201` has `transaction_id`, `from_account`, `to_account`, `amount_minor`, `currency` and `posted_at`, a text in UTC with six decimals. It has no balance, because it must be possible to build it again after 30 days (§5.2). The body of `422` is `{"error": "<reason>"}`, with the first reason that applies: `payer_not_found`, `key_reused`, `payee_not_found`, `payer_not_open`, `payee_not_open`, `currency_mismatch`, `insufficient_funds`, `balance_limit`. An account of another bank or customer counts as not found.
 
-**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
+**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. The key isn't all zeros. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
 
 `GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
 
@@ -481,12 +481,12 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 |---|---|
 | `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
 | Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
-| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch resets the count |
+| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch of requests resets the count |
 | Any other error | Stops, like any other constraint. A text that PostgreSQL can't store never gets here, because it is checked before the queue (§5.1) |
 
 **Limits.** A request waits at most 1 s for its batch, and then leaves the queue with `503`. All statements of a batch together have 2 s. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
 
-**Pruning** is a batch item as well (R2), alone in its batch: up to 1,000 old key rows at a time, when the queue is empty. After a full 1,000 it runs again, otherwise once a minute. If it fails, that doesn't count toward the three. It needs an index, or it reads every key:
+**Pruning** is a batch item as well (R2), alone in its batch: up to 1,000 old key rows at a time, when the queue is empty. After a full 1,000 it runs again, otherwise once a minute. If it fails, that doesn't count toward the three, and if it succeeds, that doesn't reset the count. It needs an index, or it reads every key:
 
 ```sql
 CREATE INDEX idempotency_created_at ON idempotency (created_at);
