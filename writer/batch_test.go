@@ -169,6 +169,23 @@ var _ = Describe("Batches", func() {
 			Expect(testutil.List(ctx, db, "SELECT amount_minor::text FROM transactions ORDER BY 1")).To(Equal([]string{"1", "3"}))
 		})
 
+		It("returns when the caller's context ends, also after the time in the queue", func() {
+			c, reached, release := held()
+			l := designLimits()
+			l.wait, l.commit = 200*time.Millisecond, 3*time.Second
+			w := rested(ctx, c, l)
+			short, stop := context.WithTimeout(ctx, 600*time.Millisecond)
+			defer stop()
+			begun := time.Now()
+			_, err := w.Submit(short, transfer(alice, bob, 1))
+			Expect(err).To(Equal(context.DeadlineExceeded))
+			Expect(time.Since(begun)).To(BeNumerically("~", 700*time.Millisecond, 150*time.Millisecond))
+			Expect(reached).To(BeClosed())
+			close(release)
+			Expect(one(ctx, w, transfer(alice, bob, 2))).To(Equal("201"))
+			Expect(testutil.List(ctx, db, "SELECT amount_minor::text FROM transactions ORDER BY 1")).To(Equal([]string{"1", "2"}))
+		})
+
 		It("gives a batch up when all its statements together take too long", func() {
 			before("INSERT", "idempotency", "PERFORM pg_sleep(0.25)")
 			before("INSERT", "transactions", "PERFORM pg_sleep(0.25)")
