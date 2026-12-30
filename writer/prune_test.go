@@ -72,7 +72,7 @@ CREATE TRIGGER t BEFORE DELETE ON idempotency EXECUTE FUNCTION f()`)
 			lines, _, spans := r.all()
 			Expect(lines).To(HaveExactElements(HavePrefix("INFO the writer has started"), "DEBUG old keys are deleted [cell 17 keys 1000]",
 				"DEBUG old keys are deleted [cell 17 keys 1000]", "DEBUG old keys are deleted [cell 17 keys 100]", HavePrefix("INFO the writer has stopped")))
-			Expect(spans).To(ContainElement("writer.prune ok 17"))
+			Expect(spans).To(ContainElement("writer.prune ok 17A"))
 		})
 
 		It("looks for old keys again after its interval, and not before", func() {
@@ -116,6 +116,35 @@ CREATE TRIGGER t BEFORE DELETE ON idempotency EXECUTE FUNCTION f()`)
 			Eventually(ctx, func() int { lines, _, _ := r.all(); return beginning(lines, "WARN old keys weren't deleted") }).Should(BeNumerically(">", 4))
 			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
 			Expect(w.Err()).NotTo(HaveOccurred())
+		})
+
+		It("waits for its interval after a deletion that failed", func() {
+			refuse("57014")
+			c := configOf(name)
+			r := newRecorder(&c)
+			started(ctx, c, designLimits())
+			failed := func() int { lines, _, _ := r.all(); return beginning(lines, "WARN old keys weren't deleted") }
+			Eventually(ctx, failed).Should(Equal(1))
+			Consistently(failed, 200*time.Millisecond).Should(Equal(1))
+		})
+
+		It("waits for a late commit, whatever became of the time of its statements", func() {
+			keys(1, "721 hours")
+			c := configOf(name)
+			deleted, late := false, false
+			watch(c, func(sent string) error {
+				deleted = deleted || strings.Contains(sent, "DELETE FROM idempotency")
+				if deleted && !late && isCommit(sent) {
+					late = true
+					time.Sleep(700 * time.Millisecond)
+				}
+				return nil
+			})
+			l := designLimits()
+			l.statements = 400 * time.Millisecond
+			w := started(ctx, c, l)
+			Eventually(ctx, left).Should(BeEmpty())
+			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
 		})
 
 		It("doesn't end the count of failed batches", func() {
@@ -208,7 +237,9 @@ CREATE TRIGGER t BEFORE INSERT ON idempotency EXECUTE FUNCTION f()`)
 			r := newRecorder(&c)
 			w := started(ctx, c, gathering())
 			yes := transfer(alice, bob, 4321)
-			Expect(said(together(ctx, w, yes, yes, transfer(alice, bob, 9999))...)).To(Equal([]string{"201", "201 again", "422 insufficient_funds"}))
+			another := yes // Uses the key again, and isn't a repeat
+			another.Transfer.Amount.Minor = 9998
+			Expect(said(together(ctx, w, yes, yes, another, transfer(alice, bob, 9999))...)).To(Equal([]string{"201", "201 again", "422 key_reused", "422 insufficient_funds"}))
 			wrong := yes
 			wrong.Actor = "\x00"
 			Expect(one(ctx, w, wrong)).To(ContainSubstring("actor has a zero byte"))
@@ -218,15 +249,15 @@ CREATE TRIGGER t BEFORE INSERT ON idempotency EXECUTE FUNCTION f()`)
 
 			// ===== STEP 2: Compare =====
 			lines, counts, spans := r.all()
-			Expect(counts).To(Equal([]string{"batch_commit_seconds map[cell:17]", "batch_refused_total map[cell:17]",
-				"idempotent_replay_total map[cell:17]", "posting_seconds map[cell:17]"}))
+			Expect(counts).To(Equal([]string{"batch_commit_seconds map[cell:17 location:A]", "batch_refused_total map[cell:17 location:A]",
+				"idempotent_replay_total map[cell:17 location:A]", "posting_seconds map[cell:17 location:A]"}))
 			for _, metric := range []string{"batch_commit_seconds", "batch_refused_total", "idempotent_replay_total", "posting_seconds"} {
 				Expect(r.count(metric)).To(Equal(1), metric)
 			}
-			Expect(spans).To(Equal([]string{"writer.Start ok 17", "writer.Submit error 17", "writer.batch error 17", "writer.batch ok 17", "writer.prune ok 17"}))
+			Expect(spans).To(Equal([]string{"writer.Start ok 17A", "writer.Submit error 17A", "writer.batch error 17A", "writer.batch ok 17A", "writer.prune ok 17A"}))
 			Expect(lines).To(ContainElements(HavePrefix("INFO the writer has started [cell 17 epoch 1 seq 0]"), HavePrefix("DEBUG a request got no answer [cell 17 error "),
 				HavePrefix("ERROR the writer has ended by itself [cell 17 error ")))
-			Expect(strings.Join(lines, "\n")).NotTo(MatchRegexp("alice|bob|bank-a|2170000|4321|9999|actor-1"))
+			Expect(strings.Join(lines, "\n")).NotTo(MatchRegexp("alice|bob|bank-a|2170000|4321|999[89]|actor-1"))
 		})
 	})
 })

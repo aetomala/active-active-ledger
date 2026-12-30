@@ -462,6 +462,8 @@ There is no "in progress" state to get stuck in, because the key and the money c
 | Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422`. It writes nothing |
 | Declined | A new decision. The decline is gone, so the payment can go through |
 
+If the key was used with another payer in the meantime, both get `422` with `key_reused` for as long as that request's row exists.
+
 ### 5.3 The batch
 
 The writer gathers up to 50 items or 5 ms, whichever comes first, and commits them as one transaction:
@@ -504,7 +506,7 @@ FROM cell_fence WHERE cell_id = $1 FOR SHARE;
 
 `FOR SHARE` conflicts with the new owner's `UPDATE`. So an old batch commits before the raise, where the new owner finds it, or it reads the new epoch and stops. In [P-2](../../probes/p2-fence/RESULT.md) no old batch landed after the raise in 3,000 takeovers. Without `FOR SHARE`, 2,078 did.
 
-**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
+**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. There is one exception. A batch that waits 500 ms for the start's lock fails, and it counts toward the three in a row that end a writer (§5.3). The lock lasts until the start's transaction has ended on the server, which can be up to 12 s after the start itself has given up. If both have ended, the cell has no writer until the next start. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
 
 ```sql
 -- Step 0, one transaction. From step 1 the epoch comes from the lease (§6.3).

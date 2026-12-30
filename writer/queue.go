@@ -12,8 +12,8 @@ import (
 // ===== Items =====
 
 // item is a request on its way through the writer. It is suitable for one call of
-// Submit. The queue owns place, and nobody changes the other fields, so an item is
-// safe for concurrent use.
+// Submit. The queue owns arrived and place, and nobody changes the other fields, so
+// an item is safe for concurrent use.
 type item struct {
 	// ===== Request =====
 	Request                   // As the caller sent it

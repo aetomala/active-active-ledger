@@ -113,7 +113,8 @@ type raised struct {
 
 // raise raises the epoch of the cell and reads what the writer keeps in memory, in
 // one transaction. If something is wrong it rolls back, so the epoch stays and a
-// writer that is running goes on. It waits for the open batch of that writer.
+// writer that is running goes on, unless a batch that waited for this transaction
+// was its third failure in a row. It waits for the open batch of that writer.
 // Returns ErrNoCell if the database has no fence for the cell, the errors of
 // schema.CheckNewest if the schema isn't the one that this program knows,
 // ErrHistory if the last entry doesn't have the number of the counter, and the

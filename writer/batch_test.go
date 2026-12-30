@@ -276,7 +276,7 @@ var _ = Describe("Batches", func() {
 	// ===== PHASE 3: Error Cases =====
 	Describe("Phase 3: Error Cases", func() {
 		It("ends after three failures in a row, and a commit resets the count", func() {
-			// ===== STEP 1: Fail Twice, and Post =====
+			// ===== STEP 1: Fail Twice, and Commit a Decline, Then a Transfer =====
 			w := started(ctx, configOf(name), designLimits())
 			fail := func(times int) {
 				GinkgoHelper()
@@ -286,10 +286,10 @@ var _ = Describe("Batches", func() {
 				}
 				testutil.Run(ctx, db, "DROP FUNCTION f_entries CASCADE")
 			}
-			for range 2 {
-				fail(2)
-				Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
-			}
+			fail(2)
+			Expect(one(ctx, w, transfer(alice, bob, 50000))).To(Equal("422 insufficient_funds"))
+			fail(2)
+			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
 
 			// ===== STEP 2: Fail Three Times =====
 			fail(3)

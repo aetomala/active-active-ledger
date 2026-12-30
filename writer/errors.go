@@ -41,7 +41,7 @@ var (
 // next Start reads the tables again.
 var (
 	// ErrFenced means that a newer writer or an upgrade of the schema has raised the
-	// epoch. Nothing of the last batch was stored.
+	// epoch, or that the fence is gone. Nothing of the last batch was stored.
 	ErrFenced = errors.New("a newer epoch exists")
 
 	// ErrRefused means that the database refused a batch, or that a row wasn't as

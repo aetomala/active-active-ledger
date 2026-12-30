@@ -306,6 +306,20 @@ var _ = Describe("Start and Stop", func() {
 			Expect(testutil.List(ctx, db, fence)).To(Equal([]string{"17 1"}))
 		})
 
+		It("ends after its limit when nobody answers its commit", func() {
+			c := configOf(name)
+			quiet := new(atomic.Bool)
+			c.Connection.AfterNetConnect = afterConnect(func(n net.Conn) net.Conn {
+				return wire{mute{n, quiet}, onFirst(commitSent, func() error { quiet.Store(true); return nil })}
+			})
+			l := designLimits()
+			l.start = 300 * time.Millisecond
+			result := make(chan error, 1)
+			go func() { _, err := start(ctx, c, l); result <- err }()
+			Eventually(result, time.Second).Should(Receive(MatchError(context.DeadlineExceeded)))
+			Expect(testutil.List(ctx, db, fence)).To(Equal([]string{"17 0"}))
+		})
+
 		It("counts everything that a start waits for together", func() {
 			// ===== STEP 1: Hold the Fence, and Longer the Table That Comes Next =====
 			released := make(chan error, 1)
@@ -387,6 +401,32 @@ var _ = Describe("Start and Stop", func() {
 			Expect(w.Stop(ctx)).To(Succeed())
 			Expect(w.Err()).NotTo(HaveOccurred())
 			Expect(testutil.Read[int](ctx, db, posted)).To(Equal(1))
+		})
+
+		It("says that the last commit is unknown, also after Stop", func() {
+			// ===== STEP 1: Hold a Batch at Its Commit =====
+			c := configOf(name)
+			reached, release := make(chan struct{}), make(chan struct{})
+			watch(c, atCommit(func() error {
+				close(reached)
+				select {
+				case <-release:
+				case <-time.After(3 * time.Second):
+				}
+				return errNetwork
+			}))
+			w := started(ctx, c, designLimits())
+			running := submit(ctx, w, transfer(alice, bob, 5))
+			Eventually(ctx, reached).Should(BeClosed())
+
+			// ===== STEP 2: Stop, and Let the Commit Fail =====
+			short, stop := context.WithTimeout(ctx, 50*time.Millisecond)
+			defer stop()
+			Expect(w.Stop(short)).To(Equal(context.DeadlineExceeded))
+			close(release)
+			Expect(said(running()...)).To(Equal([]string{ErrUnavailable.Error()}))
+			Expect(w.Stop(ctx)).To(Succeed())
+			Expect(w.Err()).To(MatchError(ErrCommit))
 		})
 
 		It("dials once for a connection, also when it is closed", func() {

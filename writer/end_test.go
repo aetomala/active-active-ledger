@@ -104,6 +104,7 @@ var _ = Describe("The end of a writer", func() {
 		Expect(r.count("commit_unknown_total")).To(Equal(e.unknown), "commit_unknown_total")
 		Expect(r.count("batch_refused_total")).To(Equal(e.refused), "batch_refused_total")
 		Expect(dials.Load()).To(Equal(e.dials))
+		Expect(w.conn.IsClosed()).To(BeTrue())
 	}
 
 	// ===== PHASE 1: By a Batch =====

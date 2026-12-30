@@ -25,7 +25,7 @@ type Writer struct {
 	// ===== Config =====
 	config Config            // Complete. Never changed.
 	limits limits            // Never changed
-	labels map[string]string // Of every metric. Never changed.
+	labels map[string]string // Of every metric and span. Never changed.
 
 	// ===== Observability =====
 	logger  observability.Logger  // Never nil
@@ -52,8 +52,11 @@ type Writer struct {
 
 // Start connects to the database, raises the epoch of the cell, and returns a
 // running writer. A writer of the same cell that is still running ends with its
-// next batch. If Start returns an error, that writer goes on, unless the error came
-// from the commit.
+// next batch. If Start returns an error, that writer goes on, with two exceptions:
+// the error came from the commit, or a batch of that writer waited for the fence
+// until it failed, and that was its third failure in a row. Start holds the fence
+// until its transaction has ended on the server, which can be up to 12 s after
+// Start has returned.
 //
 // Returns the context error if the context is cancelled before the start, and an
 // error that wraps it if the context ends meanwhile, or if the connection or the
@@ -86,7 +89,7 @@ func start(ctx context.Context, config Config, l limits) (*Writer, error) {
 
 	// ===== STEP 2: Build the Writer =====
 	w := &Writer{
-		config: c, limits: l, labels: map[string]string{"cell": strconv.Itoa(c.Cell)},
+		config: c, limits: l, labels: map[string]string{"cell": strconv.Itoa(c.Cell), "location": c.Location},
 		logger: c.Logger, metrics: c.Metrics, tracer: c.Tracer,
 		queue: newQueue(l.queue), stopping: make(chan struct{}), done: make(chan struct{}),
 	}
@@ -119,7 +122,10 @@ func start(ctx context.Context, config Config, l limits) (*Writer, error) {
 
 // Submit puts r into the queue, and returns its answer once the batch with it has
 // been committed. A decline is an answer and not an error. It is idempotent — the
-// same request with the same key gets the first answer again.
+// same request with the same key gets the first answer again, for as long as a key
+// is good. After that a transfer that posted still doesn't post again, and one that
+// was declined is decided anew. If the key was used with another payer by then,
+// both are declined with key_reused, for as long as that request's row exists.
 //
 // Returns the context error if the context is cancelled before or while Submit
 // waits. The transfer may post all the same. Returns ErrRequest if r breaks a
@@ -185,7 +191,8 @@ func (w *Writer) submit(ctx context.Context, r Request) (Answer, error) {
 	}
 
 	// ===== STEP 4: Wait for the Answer =====
-	// A batch has it. Its limits end this wait.
+	// A batch has it, and its limits end this wait. Or the queue was closed, and the
+	// outcome is there.
 	select {
 	case o := <-it.done:
 		return o.answer, o.err
@@ -218,7 +225,8 @@ func (w *Writer) Done() <-chan struct{} { return w.done }
 
 // Err returns why the writer ended by itself: an error that wraps ErrFenced,
 // ErrRefused, ErrFailing, ErrCommit or ErrReplication. It is nil while the writer
-// runs, and after Stop.
+// runs, and after Stop, unless the writer had ended before or its last batch ended
+// it.
 func (w *Writer) Err() error {
 	select {
 	case <-w.done:
@@ -521,7 +529,7 @@ func (w *Writer) disconnect() {
 	_ = w.conn.Close(ctx)
 }
 
-// startSpan starts a span that carries the cell.
+// startSpan starts a span that carries the cell and the location.
 func (w *Writer) startSpan(ctx context.Context, name string) (context.Context, observability.Span) {
 	ctx, span := w.tracer.Start(ctx, name)
 	span.SetAttributes(w.labels)

@@ -189,17 +189,18 @@ func items(requests ...Request) []*item {
 	return all
 }
 
-// problems lists everything in the tables that breaks a rule: a number that is
-// missing, a balance or a counter that doesn't match the entries, a transaction
-// that isn't balanced, an epoch that goes back, a time that differs, and a hash
-// that isn't the one of its row. It computes the hashes in SQL, by the table of
-// docs/design/ledger.md §5.6.
+// problems lists what breaks one of these rules in the tables: no number is
+// missing, each balance follows from the one before it and the amount, balances and
+// counters match the entries, a transaction is balanced and has a key and an event,
+// the epoch never goes back, the times are the same, and each hash is the one of its
+// row. It computes the hashes in SQL, by the table of docs/design/ledger.md §5.6.
 func problems(ctx context.Context, c *pgx.Conn) []string {
 	GinkgoHelper()
 	return testutil.List(ctx, c, `
 WITH e AS (
   SELECT *, row_number() OVER w AS place, lag(hash) OVER w AS hash_before, lag(epoch) OVER w AS epoch_before,
-    row_number() OVER (PARTITION BY account_id ORDER BY seq) AS account_place FROM entries WINDOW w AS (ORDER BY seq)
+    row_number() OVER a AS account_place, lag(balance_after) OVER a AS balance_before FROM entries
+    WINDOW w AS (ORDER BY seq), a AS (PARTITION BY account_id ORDER BY seq)
 ), t AS (
   SELECT txn_id, count(*) AS n, sum(amount_minor) AS total, min(seq) AS first, max(seq) AS last, max(amount_minor) AS most,
     min(posted_at) AS at, count(DISTINCT posted_at) AS times, count(DISTINCT currency) AS currencies FROM entries GROUP BY txn_id
@@ -207,6 +208,7 @@ WITH e AS (
   SELECT *, row_number() OVER (ORDER BY outbox_seq) AS place, row_number() OVER (PARTITION BY tenant ORDER BY outbox_seq) AS tenant_place FROM outbox
 )
 SELECT 'entry ' || seq || ' has a wrong number' FROM e WHERE seq <> place OR account_seq <> account_place
+UNION ALL SELECT 'entry ' || seq || ' has a wrong balance' FROM e WHERE balance_after <> balance_before + amount_minor
 UNION ALL SELECT 'entry ' || seq || ' has a wrong link' FROM e WHERE prev_hash <> coalesce(hash_before, decode(repeat('00', 32), 'hex'))
 UNION ALL SELECT 'entry ' || seq || ' has an older epoch' FROM e WHERE epoch < epoch_before
 UNION ALL SELECT 'entry ' || seq || ' has a wrong hash' FROM entries e, cell_fence f WHERE hash <> sha256(prev_hash
@@ -424,7 +426,7 @@ type recorder struct {
 	lines  []string                 // Level, message and values
 	counts map[string]int           // Metric and labels -> how often it was recorded
 	times  map[string]time.Duration // Metric -> its last duration
-	spans  map[string]int           // Name, status and cell -> how many ended
+	spans  map[string]int           // Name, status, cell and location -> how many ended
 }
 
 // newRecorder returns an empty recorder, and puts it into c.
@@ -434,11 +436,12 @@ func newRecorder(c *Config) *recorder {
 	return r
 }
 
-// count returns how often the metric name was recorded with only the label cell=17.
+// count returns how often the metric name was recorded with only the labels cell=17
+// and location=A.
 func (r *recorder) count(name string) int {
 	r.mu.Lock()
 	defer r.mu.Unlock()
-	return r.counts[name+" map[cell:17]"]
+	return r.counts[name+" map[cell:17 location:A]"]
 }
 
 // last returns the last duration of the metric name, or zero.
@@ -539,7 +542,7 @@ type recordedSpan struct {
 	r        *recorder // Gets the span when it ends
 	name     string    // As Start got it
 	status   string    // "ok", "error", or "no status"
-	cell     string    // The attribute
+	cell     string    // The attributes cell and location, one after the other
 	recorded bool      // RecordError was called
 }
 
@@ -548,8 +551,8 @@ func (s *recordedSpan) SetStatus(c observability.StatusCode, _ string) {
 	s.status = map[observability.StatusCode]string{observability.StatusOK: "ok", observability.StatusError: "error"}[c]
 }
 
-// SetAttributes keeps the cell.
-func (s *recordedSpan) SetAttributes(a map[string]string) { s.cell = a["cell"] }
+// SetAttributes keeps the cell and the location.
+func (s *recordedSpan) SetAttributes(a map[string]string) { s.cell = a["cell"] + a["location"] }
 
 // RecordError remembers that there was an error.
 func (s *recordedSpan) RecordError(error) { s.recorded = true }

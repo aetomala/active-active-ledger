@@ -318,6 +318,9 @@ var _ = Describe("Submit", func() {
 			Expect(said(again...)).To(Equal([]string{"201 again", "422 key_reused", "201 again"}))
 			Expect(again[0].answer.Body).To(MatchJSON(first[0].answer.Body))
 			Expect(everything(ctx, db)).To(Equal(before))
+
+			// ===== STEP 3: Try Again Behind a New Request =====
+			Expect(said(together(ctx, w, transfer(alice, bob, 1), r)...)).To(Equal([]string{"201", "201 again"}))
 		})
 
 		It("decides a declined transfer again when its key is gone", func() {
