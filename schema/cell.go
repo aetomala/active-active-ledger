@@ -65,7 +65,7 @@ func SetUp(ctx context.Context, conn *pgx.Conn, cell int, buckets []int) error {
 	defer func() { _ = tx.Rollback(ctx) }()
 
 	// ===== STEP 4: Check the Schema =====
-	if err := checkNewest(ctx, tx); err != nil {
+	if err := CheckNewest(ctx, tx); err != nil {
 		return err
 	}
 

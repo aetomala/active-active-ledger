@@ -417,7 +417,7 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 
 "The same body" means the same JSON value. The order of its fields can differ. The body of `201` has `transaction_id`, `from_account`, `to_account`, `amount_minor`, `currency` and `posted_at`, a text in UTC with six decimals. It has no balance, because it must be possible to build it again after 30 days (§5.2). The body of `422` is `{"error": "<reason>"}`, with the first reason that applies: `payer_not_found`, `key_reused`, `payee_not_found`, `payer_not_open`, `payee_not_open`, `currency_mismatch`, `insufficient_funds`, `balance_limit`. An account of another bank or customer counts as not found.
 
-**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
+**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. The key isn't all zeros. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
 
 `GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
 
@@ -462,6 +462,8 @@ There is no "in progress" state to get stuck in, because the key and the money c
 | Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422`. It writes nothing |
 | Declined | A new decision. The decline is gone, so the payment can go through |
 
+If the key was used with another payer in the meantime, both get `422` with `key_reused` for as long as that request's row exists.
+
 ### 5.3 The batch
 
 The writer gathers up to 50 items or 5 ms, whichever comes first, and commits them as one transaction:
@@ -481,12 +483,12 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 |---|---|
 | `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
 | Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
-| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch resets the count |
+| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch of requests resets the count |
 | Any other error | Stops, like any other constraint. A text that PostgreSQL can't store never gets here, because it is checked before the queue (§5.1) |
 
 **Limits.** A request waits at most 1 s for its batch, and then leaves the queue with `503`. All statements of a batch together have 2 s. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
 
-**Pruning** is a batch item as well (R2), alone in its batch: up to 1,000 old key rows at a time, when the queue is empty. After a full 1,000 it runs again, otherwise once a minute. If it fails, that doesn't count toward the three. It needs an index, or it reads every key:
+**Pruning** is a batch item as well (R2), alone in its batch: up to 1,000 old key rows at a time, when the queue is empty. After a full 1,000 it runs again, otherwise once a minute. If it fails, that doesn't count toward the three, and if it succeeds, that doesn't reset the count. It needs an index, or it reads every key:
 
 ```sql
 CREATE INDEX idempotency_created_at ON idempotency (created_at);
@@ -504,7 +506,7 @@ FROM cell_fence WHERE cell_id = $1 FOR SHARE;
 
 `FOR SHARE` conflicts with the new owner's `UPDATE`. So an old batch commits before the raise, where the new owner finds it, or it reads the new epoch and stops. In [P-2](../../probes/p2-fence/RESULT.md) no old batch landed after the raise in 3,000 takeovers. Without `FOR SHARE`, 2,078 did.
 
-**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
+**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. There is one exception. A batch that waits 500 ms for the start's lock fails, and it counts toward the three in a row that end a writer (§5.3). The lock lasts until the start's transaction has ended on the server, which can be up to 12 s after the start itself has given up. If both have ended, the cell has no writer until the next start. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
 
 ```sql
 -- Step 0, one transaction. From step 1 the epoch comes from the lease (§6.3).

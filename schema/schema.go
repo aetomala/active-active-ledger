@@ -212,12 +212,15 @@ func (s server) check() error {
 	return nil
 }
 
-// checkNewest compares the database of tx with the files of this version of the
-// program, and writes nothing. Returns ErrOutdated if files are missing in the
-// database, ErrUnknownVersion if it has a version that isn't among the files,
-// ErrChanged if an applied file is different now, and the wrapped error if a
-// query fails or the context ends.
-func checkNewest(ctx context.Context, tx pgx.Tx) error {
+// CheckNewest compares the database of tx with the files of this version of the
+// program, and writes nothing. It is suitable for a program that relies on the
+// schema, such as a writer that starts: ledger_writer may read what it needs. The
+// search path of tx must contain the schema public. Returns ErrOutdated if files
+// are missing in the database, ErrUnknownVersion if it has a version that isn't
+// among the files, ErrChanged if an applied file is different now, and the wrapped
+// error if a query fails or the context ends. It is safe for concurrent use with a
+// transaction for each call.
+func CheckNewest(ctx context.Context, tx pgx.Tx) error {
 	// ===== STEP 1: Load the Files =====
 	files, err := embeddedFiles()
 	if err != nil {
