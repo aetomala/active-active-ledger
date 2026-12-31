@@ -483,7 +483,7 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 |---|---|
 | `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
 | Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
-| A timeout, a full disk, a lost connection before `COMMIT` | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch of requests resets the count |
+| A timeout, a full disk, a lost connection before `COMMIT`, or an unknown commit that turns out not to have happened (§5.5) | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch of requests resets the count |
 | Any other error | Stops, like any other constraint. A text that PostgreSQL can't store never gets here, because it is checked before the queue (§5.1) |
 
 **Limits.** A request waits at most 1 s for its batch, and then leaves the queue with `503`. All statements of a batch together have 2 s. With 2,000 waiting, the next one gets `503` at once, so a slow cell doesn't fill its memory.
@@ -506,7 +506,7 @@ FROM cell_fence WHERE cell_id = $1 FOR SHARE;
 
 `FOR SHARE` conflicts with the new owner's `UPDATE`. So an old batch commits before the raise, where the new owner finds it, or it reads the new epoch and stops. In [P-2](../../probes/p2-fence/RESULT.md) no old batch landed after the raise in 3,000 takeovers. Without `FOR SHARE`, 2,078 did.
 
-**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. There is one exception. A batch that waits 500 ms for the start's lock fails, and it counts toward the three in a row that end a writer (§5.3). The lock lasts until the start's transaction has ended on the server, which can be up to 12 s after the start itself has given up. If both have ended, the cell has no writer until the next start. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
+**Every start raises the epoch.** At step 0 there is no lease, but a deploy can overlap and a hung process can come back. So a writer raises the fence before it reads anything else, and an older writer stops at its next batch. In the same transaction it checks that the schema is the one it knows and that the last entry has the number of the counter `seq`. If something is wrong it rolls back, so the epoch stays and the running writer goes on. There are two exceptions. A batch that waits 500 ms for the start's lock fails, and it counts toward the three in a row that end a writer (§5.3). A writer that is finding out what became of a commit waits for the same lock, and exits after its 10 s (§5.5). The lock lasts until the start's transaction has ended on the server, which can be up to 12 s after the start itself has given up. If both have ended, the cell has no writer until the next start. This transaction has 10 s, because a dead writer's session can hold the lock for 2 s:
 
 ```sql
 -- Step 0, one transaction. From step 1 the epoch comes from the lease (§6.3).
@@ -522,27 +522,34 @@ The fence lives in each copy, so it stops old **writers**, not old **primaries**
 
 ### 5.5 When a commit returns an error
 
-The `COMMIT` has a 1 s limit of its own and is never cancelled by a shutdown. If it returns an error, the batch may still be committed (R11). The writer answers `503` for every item in it, stops taking work, and finds out:
+The `COMMIT` has a 1 s limit of its own and is never cancelled by a shutdown. If it returns an error, the batch may still be committed (R11). That holds for every error, also for one that says the batch was rolled back. The writer answers `503` for every item in it, runs no other batch, and finds out. It closes the connection, opens a new one, and does this in one transaction:
 
-1. *From step 1:* read the primary's WAL position, and wait up to 5 s until a confirming copy has flushed past it. If none does, give the lease back.
-2. Ask `pg_xact_status` for the batch's transaction. `in progress` can be a commit that is still waiting for its copy, so ask again for up to 1 s.
-3. Still `in progress`: the `COMMIT` never arrived, and the session is an orphan that holds locks. End it, checking the transaction ID in the same statement, and ask again.
-4. *From step 1:* if the answer is `committed`, repeat step 1. A late `COMMIT` can be newer than the first position.
-5. **The tables decide.** Look for the key row of the batch's first new key. Every new key gets a row, posted or declined. If the row is there, the batch committed. If not, it didn't.
-6. Read the counters and the chain head again, and carry on.
+1. Lock the fence. The lost batch holds `FOR SHARE` on that row until it has ended, so this waits for its end, whether it commits, rolls back or loses its session:
 
-**Why not trust `pg_xact_status` alone.** After PostgreSQL restarts, it can fail with "transaction ID is in the future", or answer for another transaction that got the same ID. After that error, this batch's session is gone, so go to step 5. In every other case step 5 decides too, whatever the answer was.
+   ```sql
+   SELECT epoch FROM cell_fence WHERE cell_id = $1 FOR NO KEY UPDATE;
+   ```
 
-**If the connection fails during this,** connect again and start over. The steps change nothing except ending the orphan, so repeating them is safe. After 10 s without an answer the writer exits. The next start raises the epoch, and that waits for the orphan's lock or for its end.
+2. Compare the epoch. If it is another one, stop, as in §5.4. A newer writer can have stored the same key, so the tables no longer say what became of this batch.
+3. **The tables decide.** Look for the key row of the batch's first new key. Every new key gets a row, posted or declined. If the row is there, the batch committed. If not, it didn't. A batch of repeats and a pruning have no new key, and then there is nothing to look for.
+4. Read the counters and the chain head again. They must be exactly those after the batch if it committed, and otherwise those before it. Anything else stops the writer.
+5. Roll back, because nothing was changed.
+6. *From step 1:* read the primary's WAL position, and wait up to 5 s until a confirming copy has flushed past it. If none does, give the lease back.
 
-In [P-5](../../probes/p5-unknown-commit/RESULT.md) steps 1 to 4 gave the right answer for all 207 unknown commits, and 116 of them had committed. Step 5 is newer and hasn't been tested yet.
+Then it carries on. A batch that committed resets the count of failures (§5.3), and one that didn't adds to it. A pruning and a batch without a new key do neither.
+
+**Why not `pg_xact_status`.** After PostgreSQL restarts, it can fail with "transaction ID is in the future", or answer for another transaction that got the same ID. And the writer may not end a session that is still open: `ledger_writer` has no right to. PostgreSQL ends it after 2 s without a statement.
+
+**If the connection fails during this,** connect again and start over. The steps change nothing, so repeating them is safe. After 10 s without an answer, counted from the error, the writer exits. A shutdown ends the search at once. The next start raises the epoch, and that waits for the same lock. Requests that arrive meanwhile wait in the queue under its normal limits (§5.3).
+
+[P-5](../../probes/p5-unknown-commit/RESULT.md) resolved 207 unknown commits with an earlier procedure, which asked `pg_xact_status` and ended the session as an administrator. The one above gave the right answer for 107 in a trial without a copy, 40 of them with a crash of PostgreSQL. It has to run with a real copy before step 1.
 
 **Settings for batch connections only**
 
 | Setting | Value | Why |
 |---|---|---|
 | `statement_timeout` | 500 ms | A batch never waits long for a lock. It doesn't cut a commit short |
-| `idle_in_transaction_session_timeout` | 2 s | Ends most orphans before step 3 has to |
+| `idle_in_transaction_session_timeout` | 2 s | Ends a lost session, so that the writer gets its lock |
 | Connection settings | One set for each connection, with one address and `sslmode=verify-full` | The refused second dial below counts for one connection. With shared settings the pool could never connect again |
 | `enable_seqscan` | `off` | A new cell has no statistics yet, so PostgreSQL reads whole tables. In one test a batch's statements took 17–19 ms, and 3–4 ms with this |
 | Second dial | Refused | By default the Go driver sends a cancel request when a `COMMIT` times out. That ends the wait for the copy and shows a row that no other copy has (seen in P-5) |
@@ -924,7 +931,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | `batch_commit_seconds` | p99 > 20 ms | p99 > 100 ms for 5 min | 0 |
 | `posting_seconds` (arrival to commit) | p99 > 50 ms | p99 > 200 ms for 5 min | 0 |
 | `commit_unknown_total` | ≥ 1 | > 3 in 10 min | 0 |
-| `batch_refused_total` (a constraint other than `balance_floor`) | — | ≥ 1 | 0 |
+| `batch_refused_total` (a constraint other than `balance_floor`, or a state that isn't the writer's own) | — | ≥ 1 | 0 |
 | `idempotent_replay_total` | 10x normal | — | 0 |
 | `outbox_unpublished_age_seconds` | > 30 s | > 120 s | 2 |
 | `commit_wait_seconds` (for a copy) | p99 > 10 ms | p99 > 500 ms for 1 min | 1 |

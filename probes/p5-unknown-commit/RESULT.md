@@ -2,7 +2,7 @@
 
 **Yes.** In all 207 unknown commits, the answer matched what both copies held in the end.
 
-**Setup:** PostgreSQL 17.12, a primary and one synchronous standby on one machine, pgx 5.11.0. The steps are those of [`ledger.md` §5.5](../../docs/design/ledger.md#55-when-a-commit-returns-an-error), without step 5, which is newer. The client gives up on `COMMIT` after 1 s. A proxy between the client and the primary loses or delays data. "Idle" is `idle_in_transaction_session_timeout`: the design uses 2 s.
+**Setup:** PostgreSQL 17.12, a primary and one synchronous standby on one machine, pgx 5.11.0. The steps are those that [`ledger.md` §5.5](../../docs/design/ledger.md#55-when-a-commit-returns-an-error) had at the time. It has others now, because the writer's role may not end a session. This probe ran as an administrator. The client gives up on `COMMIT` after 1 s. A proxy between the client and the primary loses or delays data. "Idle" is `idle_in_transaction_session_timeout`: the design uses 2 s.
 
 | What went wrong | Idle | Unknown | Committed | Aborted | Terminated by the writer | Time to resolve, p50 / max |
 |---|---|---|---|---|---|---|
