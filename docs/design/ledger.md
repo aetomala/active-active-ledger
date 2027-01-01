@@ -542,6 +542,10 @@ Then it carries on. A batch that committed resets the count of failures (§5.3),
 
 **If the connection fails during this,** connect again and start over. The steps change nothing, so repeating them is safe. After 10 s without an answer, counted from the error, the writer exits. A shutdown ends the search at once. The next start raises the epoch, and that waits for the same lock. Requests that arrive meanwhile wait in the queue under its normal limits (§5.3).
 
+**If it fails with any other error,** the writer exits at once. These are the errors that also stop it in a batch (§5.3): a missing right, for example, but also too little memory, an error of the disk or a deadlock. A second try could get past some of them, but one rule for both is easier to rely on, and the next start finds the right answer.
+
+**The log says why.** When the writer exits without an answer, the line names the error of the commit and the error that ended the search. If the 10 s or a shutdown cut the last try short, it also names the error of the try before, because the last one only says that the time was over.
+
 [P-5](../../probes/p5-unknown-commit/RESULT.md) resolved 207 unknown commits with an earlier procedure, which asked `pg_xact_status` and ended the session as an administrator. The one above gave the right answer for 107 in a trial without a copy, 40 of them with a crash of PostgreSQL. It has to run with a real copy before step 1.
 
 **Settings for batch connections only**
