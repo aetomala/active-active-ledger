@@ -115,7 +115,9 @@ type raised struct {
 // raise raises the epoch of the cell and reads what the writer keeps in memory, in
 // one transaction. If something is wrong it rolls back, so the epoch stays and a
 // writer that is running goes on, unless a batch that waited for this transaction
-// was its third failure in a row. It waits for the open batch of that writer.
+// was its third failure in a row, or unless it was finding out what became of a
+// commit and waited for this transaction until its time was over. It waits for the
+// open batch of that writer.
 // Returns ErrNoCell if the database has no fence for the cell, the errors of
 // schema.CheckNewest if the schema isn't the one that this program knows,
 // ErrHistory if the last entry doesn't have the number of the counter, and the
@@ -191,7 +193,7 @@ func (r *raised) read(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("read the last entry: %w", err)
 	}
 	if seq != r.counters[counterSeq] {
-		return fmt.Errorf("%w: %d, and the counter is %d", ErrHistory, seq, r.counters[counterSeq])
+		return fmt.Errorf("%w: the last entry is %d, and the counter is %d", ErrHistory, seq, r.counters[counterSeq])
 	}
 	copy(r.head[:], hash)
 	return nil

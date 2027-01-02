@@ -54,11 +54,12 @@ type Writer struct {
 
 // Start connects to the database, raises the epoch of the cell, and returns a
 // running writer. A writer of the same cell that is still running ends with its
-// next batch. If Start returns an error, that writer goes on, with two exceptions:
+// next batch. If Start returns an error, that writer goes on, with three exceptions:
 // the error came from the commit, or a batch of that writer waited for the fence
-// until it failed, and that was its third failure in a row. Start holds the fence
-// until its transaction has ended on the server, which can be up to 12 s after
-// Start has returned.
+// until it failed, and that was its third failure in a row, or that writer was
+// finding out what became of a commit, and waited for the fence until its 10 s were
+// over. Start holds the fence until its transaction has ended on the server, which
+// can be up to 12 s after Start has returned.
 //
 // Returns the context error if the context is cancelled before the start, and an
 // error that wraps it if the context ends meanwhile, or if the connection or the
@@ -205,10 +206,10 @@ func (w *Writer) submit(ctx context.Context, r Request) (Answer, error) {
 
 // Stop ends the writer: it takes no new request, finishes the batch that is
 // running, and answers everything that still waits with ErrUnavailable. If the writer
-// is finding out what became of a commit, that ends too, without an answer. It returns
-// once the writer has ended, or the context error if ctx ends first — the writer
-// goes on stopping then. It is idempotent, also for a writer that has ended by
-// itself.
+// is finding out what became of a commit, that ends too, without an answer unless it
+// has one already. It returns once the writer has ended, or the context error if ctx
+// ends first — the writer goes on stopping then. It is idempotent, also for a writer
+// that has ended by itself.
 func (w *Writer) Stop(ctx context.Context) error {
 	w.stopOnce.Do(func() {
 		close(w.stopping)

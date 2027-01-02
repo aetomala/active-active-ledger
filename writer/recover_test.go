@@ -169,7 +169,7 @@ var _ = Describe("An unknown commit", func() {
 		n = newNetwork(c)
 	})
 
-	// run returns a running writer whose first pruning is over, and its signals.
+	// run returns a running writer whose first pruning is over, and sets r to its signals.
 	run := func(l limits) *Writer {
 		GinkgoHelper()
 		r = newRecorder(&c)
@@ -349,6 +349,21 @@ GRANT SELECT ON cell_buckets TO ledger_writer`
 			Expect(problems(ctx, db)).To(BeEmpty())
 		})
 
+		DescribeTable("finds a commit that arrives late for a login with another setting", func(set string) {
+			testutil.Run(ctx, db, "ALTER ROLE "+testutil.WriteLogin+" IN DATABASE "+name+" SET "+set)
+			w := run(designLimits())
+			n.next(nil, late)
+			it := transfer(alice, bob, 1)
+			Expect(one(ctx, w, it)).To(Equal(unavailable))
+			Expect(one(ctx, w, it)).To(Equal("201 again"))
+			Expect(outcomes()).To(Equal([]string{"committed"}))
+			Expect(problems(ctx, db)).To(BeEmpty())
+		},
+			Entry("that only reads", "default_transaction_read_only = on"),
+			Entry("that reads one snapshot", "default_transaction_isolation = 'repeatable read'"),
+			Entry("that is serializable", "default_transaction_isolation = serializable"),
+		)
+
 		DescribeTable("needs no key when a batch has only repeats", func(f fate) {
 			w := run(designLimits())
 			it := transfer(alice, bob, 1)
@@ -509,6 +524,20 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Entry("without its last entry", refused, "DELETE FROM entries WHERE seq = 4"),
 		)
 
+		DescribeTable("compares the cell also after a batch of repeats", func(sql string, want error) {
+			w := run(designLimits())
+			it := transfer(alice, bob, 1)
+			Expect(one(ctx, w, it)).To(Equal("201"))
+			n.next(behind(sql), refused)
+			Expect(one(ctx, w, it)).To(Equal(unavailable))
+			Eventually(ctx, w.Done()).Should(BeClosed())
+			Expect(w.Err()).To(MatchError(want))
+			Expect(outcomes()).To(BeEmpty())
+		},
+			Entry("with a newer epoch", "UPDATE cell_fence SET epoch = epoch + 1", ErrFenced),
+			Entry("with another hash", "UPDATE entries SET hash = sha256('') WHERE seq = 2", ErrHistory),
+		)
+
 		DescribeTable("keeps an answer that is final when the connection breaks after it", func(want error, sql string) {
 			arm := breaking("rollback")
 			w := run(designLimits())
@@ -537,6 +566,8 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Entry("for a newer epoch", "UPDATE cell_fence SET epoch = epoch + 1", ErrFenced, "a newer epoch exists: 2, and this writer has 1"),
 			Entry("for foreign keys that are off", "ALTER ROLE "+testutil.WriteLogin+" IN DATABASE this_database SET session_replication_role = replica",
 				ErrReplication, "session_replication_role isn't origin: replica"),
+			Entry("for a changed cell", "INSERT INTO cell_counters VALUES ('tenant_seq/bank-c', 1)", ErrHistory,
+				`the cell isn't as its writer left it: the outcome of the batch is "gone"`),
 		)
 
 		DescribeTable("ends the writer when the cell changes between the commit and the search", func(f fate, sql string, want error, pages int) {
@@ -835,6 +866,24 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Entry("by Stop", true, "context canceled"),
 		)
 
+		It("names Stop when it comes between two tries", func() {
+			var away atomic.Bool
+			dial := c.Connection.DialFunc
+			c.Connection.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+				if away.Load() {
+					return nil, errors.New("nobody is there")
+				}
+				return dial(ctx, network, addr)
+			}
+			w := run(designLimits())
+			n.next(func() { away.Store(true) }, refused)
+			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal(unavailable))
+			Eventually(ctx, failed).Should(BeNumerically(">", 1))
+			Expect(w.Stop(ctx)).To(Succeed())
+			Expect(w.Err()).To(MatchError(ErrCommit))
+			Expect(ending()).To(MatchRegexp("(?s)nobody is there.*, and Stop was called]$"))
+		})
+
 		It("ends at once with Stop, and the next start finds the answer", func() {
 			// ===== STEP 1: Stop During the Search =====
 			w := run(designLimits())
@@ -896,7 +945,7 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 		It("gives every key one answer while commits get lost", func() {
 			// ===== STEP 1: Lose Commits at Random =====
 			w := run(designLimits())
-			var fates []fate
+			fates := []fate{refused, answerLost, arrives, answerLost, refused, arrives} // Each caller alone makes more commits than these
 			for range 200 {
 				fates = append(fates, []fate{arrives, arrives, arrives, refused, arrives, answerLost}[rand.IntN(6)])
 			}
@@ -944,7 +993,7 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			}
 
 			// ===== STEP 3: Compare =====
-			Expect(len(outcomes())).To(BeNumerically(">", 3))
+			Expect(len(outcomes())).To(BeNumerically(">=", 4))
 			Expect(testutil.Read[int](ctx, db, "SELECT count(*) FROM transactions")).To(Equal(callers * each))
 			Expect(testutil.Read[int64](ctx, db, fmt.Sprint("SELECT balance_minor FROM accounts WHERE id = ", bob))).To(Equal(int64(callers * each)))
 			Expect(problems(ctx, db)).To(BeEmpty())

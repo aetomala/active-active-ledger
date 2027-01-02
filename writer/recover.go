@@ -72,17 +72,20 @@ func (w *Writer) resolve(ctx context.Context, b *batch, err error) error {
 		span.RecordError(lookErr)
 		span.SetStatus(observability.StatusError, lookErr.Error())
 		switch {
-		case errors.Is(lookErr, ErrFenced), errors.Is(lookErr, ErrReplication):
-			return fmt.Errorf("%w, when it looked for a commit with: %s", lookErr, err) // Without ErrCommit, because this ended the writer
 		case errors.Is(lookErr, ErrHistory):
 			w.metrics.IncrementCounter(metricRefused, w.labels)
-			return lookErr
+			fallthrough
+		case errors.Is(lookErr, ErrFenced), errors.Is(lookErr, ErrReplication):
+			return fmt.Errorf("%w, when it looked for a commit with: %s", lookErr, err) // Without ErrCommit, because this ended the writer
 		}
 		// The writer logs this when it ends. A last try that was cut off says only that, so
 		// the one before it tells what was wrong.
 		err = fmt.Errorf("%w, and the search for it ended at try %d after %v: %w", err, tries, time.Since(begun), lookErr)
 		if before != nil {
 			err = fmt.Errorf("%w, and the try before with: %s", err, before)
+		}
+		if errors.Is(ctx.Err(), context.Canceled) { // The last try can have failed before, for a reason of its own
+			err = fmt.Errorf("%w, and Stop was called", err)
 		}
 		return err
 	}
@@ -171,7 +174,7 @@ func (w *Writer) look(ctx context.Context, b *batch, deadline time.Time) (string
 		maps.Copy(counters, b.after)
 	}
 	if !maps.Equal(now.counters, counters) || now.head != head {
-		return "", fmt.Errorf("%w: the cell isn't as a batch left it that is %s", ErrHistory, outcome)
+		return "", fmt.Errorf("%w: the outcome of the batch is %q", ErrHistory, outcome)
 	}
 	return outcome, nil
 }

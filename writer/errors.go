@@ -20,8 +20,9 @@ var (
 
 	// ErrHistory is returned when the last entry doesn't have the number of the
 	// counter seq. Nothing was written. It also stops a writer that finds the cell in a
-	// state that isn't its own, after a commit returned an error.
-	ErrHistory = errors.New("the last entry doesn't match the counter")
+	// state that isn't its own, after a commit returned an error. Then the batch may be
+	// stored.
+	ErrHistory = errors.New("the cell isn't as its writer left it")
 )
 
 // Sentinel errors for Submit. The key can be used again after each of them.
