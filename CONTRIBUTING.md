@@ -15,6 +15,8 @@ The design in [`docs/design/`](docs/design/ledger.md) says what to build. If it 
 
 `make ci` runs the checks of the root module. The tests that need PostgreSQL are skipped without one, so set the two variables in the [README](README.md#build-and-test) before you open a pull request. Tests run one package at a time (`-p 1`), because tests that measure time fail falsely in parallel.
 
+CI also looks for known vulnerabilities that the code reaches, with `govulncheck ./...` in the root module and in `probes/`. Most of them are in Go's own library, so an older Go on your machine can find some that CI doesn't.
+
 ## Changes to the design
 
 - A change that breaks or adds a rule changes the design in the same pull request.
