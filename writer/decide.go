@@ -12,8 +12,9 @@ import (
 
 // ===== Accounts =====
 
-// account is a row of the table accounts, as a batch sees it while it decides. It
-// is suitable for one batch. It isn't safe for concurrent use.
+// account is a row of the table accounts and the open day of its bank, as a batch
+// sees them while it decides. It is suitable for one batch. It isn't safe for
+// concurrent use.
 type account struct {
 	// ===== Fixed =====
 	id        int64   // Its number

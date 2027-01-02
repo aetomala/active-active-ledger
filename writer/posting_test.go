@@ -155,7 +155,7 @@ var _ = Describe("Submit", func() {
 			large.Key = small.Key
 			Expect(said(together(ctx, w, small, large, in("Bank-A", alice, bob), in("bank-a", alice, 217000000000032))...)).To(
 				Equal([]string{"201", "201", "422 payer_not_found", "422 payee_not_found"}))
-			Expect(testutil.List(ctx, db, `SELECT tenant || ' ' || tenant_seq FROM outbox ORDER BY outbox_seq`)).To(Equal([]string{"bank-a 1", "Bank-A 1"}))
+			Expect(testutil.List(ctx, db, `SELECT concat_ws(' ', tenant, tenant_seq, payload->>'business_date') FROM outbox ORDER BY outbox_seq`)).To(Equal([]string{"bank-a 1 2026-11-27", "Bank-A 1 2026-11-26"}))
 			Expect(problems(ctx, db)).To(BeEmpty())
 		})
 
@@ -347,6 +347,26 @@ var _ = Describe("Submit", func() {
 
 			// ===== STEP 3: Try Again Behind a New Request =====
 			Expect(said(together(ctx, w, transfer(alice, bob, 1), r)...)).To(Equal([]string{"201", "201 again"}))
+		})
+
+		It("gives each late retry of a batch the days of its own transaction", func() {
+			// ===== STEP 1: Post on Three Days, and Lose the Keys =====
+			w := started(ctx, configOf(name), gathering())
+			requests := []Request{transfer(alice, bob, 1), transfer(alice, bob, 2), transfer(carol, dave, 3)}
+			first := together(ctx, w, requests[0])
+			testutil.Run(ctx, db, "UPDATE banks SET open_date = '2026-11-30' WHERE tenant = 'bank-a'")
+			first = append(first, together(ctx, w, requests[1:]...)...)
+			testutil.Run(ctx, db, "DELETE FROM idempotency")
+
+			// ===== STEP 2: Try Again in Three Orders =====
+			for _, order := range [][]int{{0, 1, 2}, {2, 1, 0}, {1, 0, 2}} {
+				again := together(ctx, w, requests[order[0]], requests[order[1]], requests[order[2]])
+				Expect(said(again...)).To(Equal([]string{"201 again", "201 again", "201 again"}))
+				for i, n := range order {
+					Expect(again[i].answer.Body).To(MatchJSON(first[n].answer.Body))
+					Expect(again[i].answer.Body).To(ContainSubstring(`"business_date":"` + []string{"2026-11-27", "2026-11-30", "2026-12-31"}[n] + `"`))
+				}
+			}
 		})
 
 		DescribeTable("writes a day with ten characters", func(day string) {

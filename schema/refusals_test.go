@@ -31,7 +31,8 @@ INSERT INTO cell_owners (epoch, location) VALUES (1, 'A');
 INSERT INTO cell_counters VALUES ('seq', 1);
 INSERT INTO cell_buckets VALUES (0, 0), (217, 2), (4113, 1);`
 
-// oldRows are the rows of base as the first two schemas have them, without cellRows.
+// oldRows are an account, a posting with one entry, and its key, in the form of the
+// first two schemas. They go after cellRows.
 const oldRows = `
 INSERT INTO accounts (id, tenant, customer, currency) VALUES (217000000000001, 'bank-x', 'c1', 'USD');
 INSERT INTO transactions VALUES (` + id1 + `, 'bank-x', 'posting', 5, 'USD', ` + hash + `, 1);
