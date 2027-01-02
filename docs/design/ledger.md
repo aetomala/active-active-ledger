@@ -475,7 +475,7 @@ The writer gathers up to 50 items or 5 ms, whichever comes first, and commits th
 5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet. A counter only goes up, and an account changes only if its balance and `account_seq` are still those of step 2. Check that every row was written: a missing one stops the writer, like a constraint.
 6. Commit, and wait for one confirming copy (from step 1).
 
-Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance. The isolation level is `READ COMMITTED`, which is enough because only one writer passes the fence. The writer keeps the counters and the chain head in memory. It reads them once after it has raised the fence, and again after §5.5.
+Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance. The isolation level is `READ COMMITTED`, which is enough because only one writer passes the fence. The writer keeps the counters and the chain head in memory. It reads them once after it has raised the fence, and compares them with the tables during §5.5.
 
 **When the database refuses a batch,** the error says what to do:
 
@@ -540,7 +540,7 @@ Then it carries on. A batch that committed resets the count of failures (§5.3),
 
 **Why not `pg_xact_status`.** After PostgreSQL restarts, it can fail with "transaction ID is in the future", or answer for another transaction that got the same ID. And the writer may not end a session that is still open: `ledger_writer` has no right to. PostgreSQL ends it after 2 s without a statement.
 
-**If the connection fails during this,** connect again and start over. The steps change nothing, so repeating them is safe. After 10 s without an answer, counted from the error, the writer exits. A shutdown ends the search at once. The next start raises the epoch, and that waits for the same lock. Requests that arrive meanwhile wait in the queue under its normal limits (§5.3).
+**If the connection fails during this, a statement is cancelled or the disk is full,** connect again and start over. The steps change nothing, so repeating them is safe. After 10 s without an answer, counted from the error, the writer exits. A shutdown ends the search at once. The next start raises the epoch, and that waits for the same lock. Requests that arrive meanwhile wait in the queue under its normal limits (§5.3).
 
 **If it fails with any other error,** the writer exits at once. These are the errors that also stop it in a batch (§5.3): a missing right, for example, but also too little memory, an error of the disk or a deadlock. A second try could get past some of them, but one rule for both is easier to rely on, and the next start finds the right answer.
 
@@ -920,7 +920,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | Two locations are lost | Writes stop | Fail closed. Going on without a second copy needs two approvals and an audit record | `takeover_blocked` |
 | etcd loses its majority | Writes stop everywhere within 10 s | Fail closed | `lease_store_healthy` |
 | The directory loses its majority | Nothing, until a cell has to move | Gateways use the last map. No cell can change owner | `directory_healthy` |
-| A commit times out | `503` for up to 50 requests | §5.5 | `commit_unknown_total` |
+| A commit returns an error | `503` for its batch, and for every request that has waited 1 s before the writer knows the outcome | §5.5, for at most 10 s. Without an answer by then the writer exits, and the cell has none until the next start | `commit_unknown_total` |
 | The log ends before the checkpoint | The cell stays closed | Confirmed postings are missing from this copy. The cell is frozen until an operator has compared every copy | `cell_frozen` |
 | Copies hold different histories | Nothing | Freeze moves, find the odd one of three, rebuild it | `chain_mismatch_total` |
 | A transfer stays unanswered | The payee waits | The relay repeats it. After 5 minutes a person looks | `transfer_pending_age_seconds` |
