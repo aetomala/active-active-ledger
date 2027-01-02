@@ -861,6 +861,7 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Eventually(ctx, w.Done()).Should(BeClosed())
 			Expect(w.Err()).To(MatchError(ErrCommit))
 			Expect(ending()).To(MatchRegexp("(?s)ended at try 3 after [0-9.]+ms: .*" + last + ".*, and the try before with: .*nobody is there"))
+			Expect(strings.HasSuffix(ending(), ", and Stop was called]")).To(Equal(stop))
 		},
 			Entry("by the limit", false, "context deadline exceeded"),
 			Entry("by Stop", true, "context canceled"),
