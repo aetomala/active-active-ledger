@@ -38,7 +38,8 @@ var _ = Describe("Without a database", func() {
 		It("has the limits of the design", func() {
 			Expect(designLimits()).To(Equal(limits{
 				batch: 50, gather: 5 * time.Millisecond, wait: time.Second, queue: 2000,
-				start: 10 * time.Second, statements: 2 * time.Second, commit: time.Second, failures: 3,
+				start: 10 * time.Second, statements: 2 * time.Second, commit: time.Second,
+				resolve: 10 * time.Second, again: 50 * time.Millisecond, failures: 3,
 				pruneRows: 1000, pruneEvery: time.Minute,
 			}))
 		})

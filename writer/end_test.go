@@ -48,7 +48,6 @@ var _ = Describe("The end of a writer", func() {
 	})
 
 	// The causes.
-	nothing := func() {}
 	newer := func() { GinkgoHelper(); started(ctx, configOf(name), designLimits()) }
 	replica := func() {
 		GinkgoHelper()
@@ -61,12 +60,24 @@ var _ = Describe("The end of a writer", func() {
 			testutil.Run(ctx, db, "CREATE TRIGGER t BEFORE "+event+" ON "+table+" EXECUTE FUNCTION f()")
 		}
 	}
+	counter := func() {
+		GinkgoHelper()
+		testutil.Run(ctx, db, "INSERT INTO cell_counters VALUES ('tenant_seq/bank-c', 1)")
+	}
+	busy := func() { // The fence is locked, as by a session that doesn't end. A batch can still go on.
+		GinkgoHelper()
+		tx, err := testutil.Connect(ctx, "", name).Begin(ctx)
+		Expect(err).NotTo(HaveOccurred())
+		_, err = tx.Exec(ctx, "SELECT 1 FROM cell_fence FOR SHARE")
+		Expect(err).NotTo(HaveOccurred())
+	}
 
 	// check runs a writer, spoils the cell, sends requests one after the other, and
 	// compares how the writer ended.
 	check := func(e end, l limits, requests int) {
 		GinkgoHelper()
 		// ===== STEP 1: Run a Writer Whose Connection Can Break =====
+		l.resolve = 500 * time.Millisecond
 		c := configOf(name)
 		var armed, broken atomic.Bool
 		var dials atomic.Int64
@@ -94,7 +105,7 @@ var _ = Describe("The end of a writer", func() {
 
 		// ===== STEP 3: Compare =====
 		Expect(broken.Load()).To(Equal(e.breakAt != ""))
-		for _, known := range []error{ErrFenced, ErrRefused, ErrFailing, ErrCommit, ErrReplication} {
+		for _, known := range []error{ErrFenced, ErrRefused, ErrFailing, ErrCommit, ErrReplication, ErrHistory} {
 			if known == e.want {
 				Expect(w.Err()).To(MatchError(known))
 			} else {
@@ -115,7 +126,9 @@ var _ = Describe("The end of a writer", func() {
 			Entry("for foreign keys that are off on a later connection", func() end { return end{replica, "INSERT INTO entries", ErrReplication, 0, 0, 2} }, 2),
 			Entry("for three failures in a row", func() end { return end{refuse("INSERT", "entries", "53100"), "", ErrFailing, 0, 0, 1} }, 3),
 			Entry("for a constraint", func() end { return end{refuse("INSERT", "entries", "23505"), "", ErrRefused, 0, 1, 1} }, 1),
-			Entry("for an unknown commit", func() end { return end{nothing, commitSent, ErrCommit, 1, 0, 1} }, 1),
+			Entry("for a commit that stays unknown", func() end { return end{busy, commitSent, ErrCommit, 1, 0, 2} }, 1),
+			Entry("for an unknown commit and a changed cell", func() end { return end{counter, commitSent, ErrHistory, 1, 1, 2} }, 1),
+			Entry("for an unknown commit and foreign keys that are off", func() end { return end{replica, commitSent, ErrReplication, 1, 0, 2} }, 1),
 		)
 	})
 
@@ -130,7 +143,9 @@ var _ = Describe("The end of a writer", func() {
 			Entry("for a newer writer when the connection breaks too", func() end { return end{newer, "rollback", ErrFenced, 0, 0, 1} }),
 			Entry("for foreign keys that are off on a later connection", func() end { return end{replica, "begin", ErrReplication, 0, 0, 2} }),
 			Entry("for a missing right", func() end { return end{refuse("DELETE", "idempotency", "42501"), "", ErrRefused, 0, 1, 1} }),
-			Entry("for an unknown commit", func() end { return end{nothing, commitSent, ErrCommit, 1, 0, 1} }),
+			Entry("for a commit that stays unknown", func() end { return end{busy, commitSent, ErrCommit, 1, 0, 2} }),
+			Entry("for an unknown commit and a changed cell", func() end { return end{counter, commitSent, ErrHistory, 1, 1, 2} }),
+			Entry("for an unknown commit and foreign keys that are off", func() end { return end{replica, commitSent, ErrReplication, 1, 0, 2} }),
 		)
 	})
 })

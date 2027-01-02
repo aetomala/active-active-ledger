@@ -34,8 +34,8 @@ type batch struct {
 	// ===== Cell =====
 	cell  int       // Its number
 	epoch int64     // The epoch of the fence, and so the writer's own
-	xid   uint64    // The transaction, for finding out what became of a commit
-	pid   uint32    // The session, for the same
+	xid   uint64    // The transaction, for the log
+	pid   uint32    // The session, for the log
 	now   time.Time // The time of the transaction, by the database's clock
 
 	// ===== What Was Read =====

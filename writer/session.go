@@ -101,8 +101,9 @@ func once(dial pgconn.DialFunc) pgconn.DialFunc {
 
 // ===== Fence =====
 
-// raised is what a new writer reads after it has raised the epoch. It is suitable
-// for one start. Its maps are shared by copies, so it isn't safe for concurrent
+// raised is what a new writer reads after it has raised the epoch, and what it reads
+// again after a commit returned an error. It is suitable for one start, and for one
+// such look at the cell. Its maps are shared by copies, so it isn't safe for concurrent
 // use while the writer runs.
 type raised struct {
 	epoch    int64            // The writer's own epoch
@@ -114,7 +115,9 @@ type raised struct {
 // raise raises the epoch of the cell and reads what the writer keeps in memory, in
 // one transaction. If something is wrong it rolls back, so the epoch stays and a
 // writer that is running goes on, unless a batch that waited for this transaction
-// was its third failure in a row. It waits for the open batch of that writer.
+// was its third failure in a row, or unless it was finding out what became of a
+// commit and waited for this transaction until its time was over. It waits for the
+// open batch of that writer.
 // Returns ErrNoCell if the database has no fence for the cell, the errors of
 // schema.CheckNewest if the schema isn't the one that this program knows,
 // ErrHistory if the last entry doesn't have the number of the counter, and the
@@ -128,8 +131,8 @@ func raise(ctx context.Context, conn *pgx.Conn, cell int, location string, limit
 		return raised{}, err
 	}
 	defer func() { _ = tx.Rollback(ctx) }()
-	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", strconv.FormatInt(limit.Milliseconds(), 10)); err != nil {
-		return raised{}, fmt.Errorf("set the limit of the start: %w", err)
+	if err := limitStatements(ctx, tx, limit); err != nil {
+		return raised{}, err
 	}
 
 	// ===== STEP 2: Raise the Epoch =====
@@ -190,7 +193,7 @@ func (r *raised) read(ctx context.Context, tx pgx.Tx) error {
 		return fmt.Errorf("read the last entry: %w", err)
 	}
 	if seq != r.counters[counterSeq] {
-		return fmt.Errorf("%w: %d, and the counter is %d", ErrHistory, seq, r.counters[counterSeq])
+		return fmt.Errorf("%w: the last entry is %d, and the counter is %d", ErrHistory, seq, r.counters[counterSeq])
 	}
 	copy(r.head[:], hash)
 	return nil
@@ -204,6 +207,17 @@ func begin(ctx context.Context, conn *pgx.Conn) (pgx.Tx, error) {
 		return nil, fmt.Errorf("begin: %w", err)
 	}
 	return tx, nil
+}
+
+// limitStatements gives each later statement of tx the time d in place of the one
+// that the connection has. It is for a transaction that waits for another one's lock.
+// Less than a millisecond counts as one, because zero would mean no limit.
+func limitStatements(ctx context.Context, tx pgx.Tx, d time.Duration) error {
+	ms := strconv.FormatInt(max(1, d.Milliseconds()), 10)
+	if _, err := tx.Exec(ctx, "SELECT set_config('statement_timeout', $1, true)", ms); err != nil {
+		return fmt.Errorf("set the limit of a statement: %w", err)
+	}
+	return nil
 }
 
 // ===== Errors =====

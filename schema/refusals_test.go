@@ -352,11 +352,11 @@ var _ = Describe("Tables", func() {
 			Entry("read the schema's version", "SELECT max(version) FROM schema_migrations"),
 		)
 
-		It("let the writer end a session of its own login", func() {
-			orphan := connect(ctx, writeLogin, writer.Config().Database)
-			var ended bool
-			Expect(writer.QueryRow(ctx, "SELECT pg_terminate_backend($1)", orphan.PgConn().PID()).Scan(&ended)).To(Succeed())
-			Expect(ended).To(BeTrue())
+		It("don't let the writer's role end a session of its own login", func() {
+			other := connect(ctx, writeLogin, writer.Config().Database)
+			run(ctx, writer, "SET ROLE ledger_writer")
+			_, err := writer.Exec(ctx, "SELECT pg_terminate_backend($1)", other.PgConn().PID())
+			Expect(code(err)).To(Equal("42501"))
 		})
 	})
 

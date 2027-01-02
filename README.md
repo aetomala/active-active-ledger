@@ -2,7 +2,7 @@
 
 A bank ledger that grows from one database into one that takes writes in two cloud providers, while each account still has exactly one writer.
 
-**Status:** step 0 is being built. The schema of a cell exists, and the code that applies it and writes a new cell's first rows. So do amounts, entries and their hashes, and the writer. When a commit returns an error, the writer stops. It doesn't yet find out what became of it. The API doesn't exist yet.
+**Status:** step 0 is being built. The schema of a cell exists, and the code that applies it and writes a new cell's first rows. So do amounts, entries and their hashes, and the writer. When a commit returns an error, the writer finds out what became of it and goes on. The API doesn't exist yet.
 
 The design is in [`docs/design/`](docs/design/ledger.md).
 
