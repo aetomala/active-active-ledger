@@ -78,7 +78,7 @@ type stored struct {
 // its answer again. It is a plain value, so copies are safe for concurrent use.
 type earlier struct {
 	hash [sha256.Size]byte // Of the request that posted
-	at   time.Time         // When it posted
+	at   times             // When it posted, and its days
 }
 
 // keyRows are the new rows of idempotency, one list for each column. It is suitable
@@ -101,6 +101,8 @@ type txnRows struct {
 	currencies []string    // currency
 	hashes     [][]byte    // request_hash
 	firstSeqs  []int64     // first_seq
+	businesses []time.Time // business_date
+	effectives []time.Time // effective_date
 }
 
 // entryRows are the new rows of entries, one list for each column. It is suitable
@@ -118,6 +120,8 @@ type entryRows struct {
 	requestIDs  []string    // request_id
 	prevHashes  [][]byte    // prev_hash
 	hashes      [][]byte    // hash
+	businesses  []time.Time // business_date
+	effectives  []time.Time // effective_date
 }
 
 // outboxRows are the new rows of outbox, one list for each column. It is suitable
@@ -186,21 +190,23 @@ FROM idempotency i JOIN (SELECT DISTINCT * FROM unnest($1::text[], $2::uuid[]) A
 		}
 	}
 	var id uuid.UUID
-	var at time.Time
-	rows, _ = tx.Query(ctx, "SELECT txn_id, request_hash, created_at FROM transactions WHERE txn_id = ANY($1)", ids)
-	if _, err := pgx.ForEachRow(rows, []any{&id, &hash, &at}, func() error {
+	var at times
+	rows, _ = tx.Query(ctx, `SELECT txn_id, request_hash, created_at, business_date, effective_date
+FROM transactions WHERE txn_id = ANY($1)`, ids)
+	if _, err := pgx.ForEachRow(rows, []any{&id, &hash, &at.posted, &at.business, &at.effective}, func() error {
 		b.posted[id] = earlier{[sha256.Size]byte(hash), at}
 		return nil
 	}); err != nil {
 		return fmt.Errorf("read the transactions: %w", err)
 	}
 
-	// ===== STEP 3: Read the Accounts =====
-	rows, _ = tx.Query(ctx, `SELECT id, tenant, customer, class, currency, overdraft_allowed, status, balance_minor, account_seq
-FROM accounts WHERE id = ANY($1)`, numbers)
+	// ===== STEP 3: Read the Accounts, and the Open Day of Each Bank =====
+	// No account is lost in the join: each one has a bank (account_bank).
+	rows, _ = tx.Query(ctx, `SELECT id, tenant, customer, class, currency, overdraft_allowed, status, balance_minor, account_seq, open_date
+FROM accounts JOIN banks USING (tenant) WHERE id = ANY($1)`, numbers)
 	accounts, err := pgx.CollectRows(rows, func(row pgx.CollectableRow) (*account, error) {
 		var a account
-		err := row.Scan(&a.id, &a.tenant, &a.customer, &a.class, &a.currency, &a.overdraft, &a.status, &a.balance, &a.seq)
+		err := row.Scan(&a.id, &a.tenant, &a.customer, &a.class, &a.currency, &a.overdraft, &a.status, &a.balance, &a.seq, &a.openDay)
 		a.oldBalance, a.oldSeq = a.balance, a.seq
 		return &a, err
 	})
@@ -290,29 +296,33 @@ func (b *batch) store(it *item, txnID *uuid.UUID, a Answer) {
 // the payee's.
 func (b *batch) post(it *item, payer, payee *account) {
 	// ===== STEP 1: Add the Entries =====
+	// A customer's transfer counts from the day on which it is booked.
+	at := times{posted: b.now, business: payer.openDay, effective: payer.openDay}
 	amount := it.Transfer.Amount.Minor
-	entries := []eventEntry{b.entry(it, payer, -amount), b.entry(it, payee, amount)}
+	entries := []eventEntry{b.entry(it, payer, -amount, at), b.entry(it, payee, amount, at)}
 
 	// ===== STEP 2: Add the Transaction =====
 	t := &b.txnRows
 	t.ids, t.tenants, t.amounts = append(t.ids, it.txnID), append(t.tenants, it.Tenant), append(t.amounts, amount)
 	t.currencies, t.hashes, t.firstSeqs = append(t.currencies, payer.currency), append(t.hashes, it.hash[:]), append(t.firstSeqs, entries[0].Seq)
+	t.businesses, t.effectives = append(t.businesses, at.business), append(t.effectives, at.effective)
 
 	// ===== STEP 3: Add the Event =====
 	o := &b.outboxRows
 	o.seqs, o.eventIDs = append(o.seqs, b.next(counterOutbox)), append(o.eventIDs, eventID(b.cell, it.txnID))
 	o.tenants, o.tenantSeqs = append(o.tenants, it.Tenant), append(o.tenantSeqs, b.next(tenantSeq+it.Tenant))
-	o.txnIDs, o.payloads = append(o.txnIDs, it.txnID), append(o.payloads, eventPayload(payer.currency, b.now, entries))
+	o.txnIDs, o.payloads = append(o.txnIDs, it.txnID), append(o.payloads, eventPayload(payer.currency, at, entries))
 
 	// ===== STEP 4: Add the Answer =====
-	a := Answer{Status: statusPosted, Body: postedBody(it.txnID, it.Transfer, b.now)}
+	a := Answer{Status: statusPosted, Body: postedBody(it.txnID, it.Transfer, at)}
 	b.store(it, &it.txnID, a)
 	b.answer(a)
 	b.fresh[len(b.fresh)-1] = true
 }
 
-// entry changes the balance of a by minor, and adds the entry for it to the chain.
-func (b *batch) entry(it *item, a *account, minor int64) eventEntry {
+// entry changes the balance of a by minor, and adds the entry for it, with the times
+// at, to the chain.
+func (b *batch) entry(it *item, a *account, minor int64, at times) eventEntry {
 	// ===== STEP 1: Change the Account =====
 	if a.seq == a.oldSeq {
 		b.changed = append(b.changed, a)
@@ -324,7 +334,8 @@ func (b *batch) entry(it *item, a *account, minor int64) eventEntry {
 	e := ledger.Entry{
 		PrevHash: b.head, Cell: b.cell, Seq: b.next(counterSeq), AccountSeq: a.seq, TxnID: it.txnID, AccountID: a.id,
 		Amount: ledger.Money{Minor: minor, Currency: a.currency}, BalanceAfter: a.balance, Kind: ledger.KindPosting,
-		PostedAt: b.now, Epoch: b.epoch, Actor: it.Actor, Channel: it.Channel, RequestID: it.RequestID,
+		PostedAt: at.posted, Epoch: b.epoch, BusinessDate: at.business, EffectiveDate: at.effective,
+		Actor: it.Actor, Channel: it.Channel, RequestID: it.RequestID,
 	}
 	b.head = e.Hash()
 
@@ -335,6 +346,7 @@ func (b *batch) entry(it *item, a *account, minor int64) eventEntry {
 	r.accountSeqs, r.amounts, r.currencies = append(r.accountSeqs, a.seq), append(r.amounts, minor), append(r.currencies, a.currency)
 	r.balances, r.actors, r.channels = append(r.balances, a.balance), append(r.actors, it.Actor), append(r.channels, it.Channel)
 	r.requestIDs, r.prevHashes, r.hashes = append(r.requestIDs, it.RequestID), append(r.prevHashes, prev[:]), append(r.hashes, hash[:])
+	r.businesses, r.effectives = append(r.businesses, at.business), append(r.effectives, at.effective)
 	return eventEntry{Seq: e.Seq, AccountID: a.id, AccountSeq: a.seq, Amount: minor, BalanceAfter: a.balance}
 }
 
@@ -375,15 +387,18 @@ func (b *batch) write(ctx context.Context, tx pgx.Tx) error {
 		{"idempotency", len(k.keys), `INSERT INTO idempotency (tenant, key, request_hash, txn_id, status_code, response)
 SELECT * FROM unnest($1::text[], $2::uuid[], $3::bytea[], $4::uuid[], $5::smallint[], $6::jsonb[])`,
 			[]any{k.tenants, k.keys, k.hashes, k.txnIDs, k.statuses, k.bodies}},
-		{"transactions", len(t.ids), `INSERT INTO transactions (txn_id, tenant, amount_minor, currency, request_hash, first_seq, kind)
-SELECT *, $7::text FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::text[], $5::bytea[], $6::bigint[])`,
-			[]any{t.ids, t.tenants, t.amounts, t.currencies, t.hashes, t.firstSeqs, ledger.KindPosting}},
+		{"transactions", len(t.ids), `INSERT INTO transactions (txn_id, tenant, amount_minor, currency, request_hash, first_seq,
+  business_date, effective_date, kind)
+SELECT *, $9::text FROM unnest($1::uuid[], $2::text[], $3::bigint[], $4::text[], $5::bytea[], $6::bigint[], $7::date[], $8::date[])`,
+			[]any{t.ids, t.tenants, t.amounts, t.currencies, t.hashes, t.firstSeqs, t.businesses, t.effectives, ledger.KindPosting}},
 		{"entries", len(e.seqs), `INSERT INTO entries (seq, txn_id, account_id, account_seq, amount_minor, currency, balance_after,
-  actor, channel, request_id, prev_hash, hash, kind, epoch, posted_at)
-SELECT *, $13::text, $14::bigint, $15::timestamptz FROM unnest($1::bigint[], $2::uuid[], $3::bigint[], $4::bigint[],
-  $5::bigint[], $6::text[], $7::bigint[], $8::text[], $9::text[], $10::text[], $11::bytea[], $12::bytea[])`,
+  actor, channel, request_id, prev_hash, hash, business_date, effective_date,
+  kind, epoch, posted_at, transaction_code, external_ref)
+SELECT *, $15::text, $16::bigint, $17::timestamptz, '', '' FROM unnest($1::bigint[], $2::uuid[], $3::bigint[], $4::bigint[],
+  $5::bigint[], $6::text[], $7::bigint[], $8::text[], $9::text[], $10::text[], $11::bytea[], $12::bytea[],
+  $13::date[], $14::date[])`,
 			[]any{e.seqs, e.txnIDs, e.accounts, e.accountSeqs, e.amounts, e.currencies, e.balances,
-				e.actors, e.channels, e.requestIDs, e.prevHashes, e.hashes, ledger.KindPosting, b.epoch, b.now}},
+				e.actors, e.channels, e.requestIDs, e.prevHashes, e.hashes, e.businesses, e.effectives, ledger.KindPosting, b.epoch, b.now}},
 		{"accounts", len(ids), `UPDATE accounts a SET balance_minor = x.balance, account_seq = x.seq
 FROM unnest($1::bigint[], $2::bigint[], $3::bigint[], $4::bigint[], $5::bigint[]) AS x (id, balance, seq, old_balance, old_seq)
 WHERE a.id = x.id AND a.balance_minor = x.old_balance AND a.account_seq = x.old_seq`,

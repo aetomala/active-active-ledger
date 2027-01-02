@@ -17,13 +17,13 @@ import (
 // These hashes were computed outside this package, by a Python program and by
 // PostgreSQL. A change here means that every stored hash becomes wrong.
 const (
-	payerHash  = "b13bf790cfc67906437d26b866e0dfe4d08bdb8e558af5f85a4b90dab3429278"
-	payeeHash  = "a9f2a1bded64afbd3318e9c01710e8f463c5a1e7a4717274bbb1733b32b654cc"
-	fullHash   = "75063b725c888837ef799dd6d87944c5cabad009c40b162f72741e95fc646abc"
-	wideHash   = "dd52226af2e624f8162d27d73c1c19214102a75941de0c099e6637a6864d8d94"
-	everyHash  = "c4d970912965ef1708d901bda090cb7706e50f7e62fb418e09182145aa565770"
-	year2300   = "5777847e5a56d25f4de03bfec3b84ce36fbfeeea728438ed527b28f19794e488"
-	cell5Hash  = "77f008e7e611ffe6d8b496826b812b5181da76c9ccd7a20b36b2cd1435968a38"
+	payerHash  = "a5e44780c8de19084c1f301ad4930337667ecc7a2ca1cca14a539c43c4845b17"
+	payeeHash  = "398405516642a19e8207dd648c5411dc275d615f2a4b7705d2cf65c3d59ef1c3"
+	fullHash   = "f668d53f032d6ffbaec095ac87456a14a8ab8b2548fa72e5f63e389f3a4e147f"
+	wideHash   = "29c38d4f78a639682dd92b379a65ff2f82b8b5627b09c9792a9fac06dec31657"
+	everyHash  = "284e024f004cca821006ff3f23097ff0a895e15e778843dedb6aaa6cb364393d"
+	year2300   = "e380eac322d3f8720853082ca2467ffa7840806bc1a2458fd9a71beca2df3cae"
+	cell5Hash  = "fdd9ee2f551e6e9612b7d430ff42834c5ef06aa308ab05e650f8c43282363f07"
 	postingID  = "34b41d2e-e7e2-5bd7-8714-afb64f67e02a"
 	reversalID = "f43489d1-1d16-59b3-88e5-2b777eaf42da"
 )
@@ -57,10 +57,14 @@ var _ = Describe("Entry", func() {
 
 	BeforeEach(func() {
 		posted := time.Date(2026, time.December, 29, 2, 36, 51, 123456000, time.UTC)
+		day := func(year int, month time.Month, d int) time.Time {
+			return time.Date(year, month, d, 0, 0, 0, 0, time.UTC)
+		}
 		payer = ledger.Entry{
 			Cell: 17, Seq: 1, AccountSeq: 1, TxnID: uuid.MustParse(postingID), AccountID: 217000000000123,
 			Amount: ledger.Money{Minor: -5000, Currency: "USD"}, BalanceAfter: 95000,
 			Kind: "posting", PostedAt: posted, Epoch: 1,
+			BusinessDate: day(2026, time.December, 29), EffectiveDate: day(2026, time.December, 29),
 			Actor: "customer", Channel: "mobile", RequestID: "req-1",
 		}
 
@@ -75,7 +79,9 @@ var _ = Describe("Entry", func() {
 			Amount: ledger.Money{Minor: -9223372036854775807, Currency: "JPY"}, BalanceAfter: -9223372036854770807,
 			Kind: "reversal", Reverses: uuid.NullUUID{UUID: uuid.MustParse(postingID), Valid: true},
 			PostedAt: posted.Add(876543 * time.Microsecond), Epoch: 9,
+			BusinessDate: day(2027, time.February, 1), EffectiveDate: day(2026, time.December, 31),
 			Actor: "Zoë Müller 😀", Channel: "branch", RequestID: "req-2", ReasonCode: "duplicate", PolicyVersion: "v7",
+			TransactionCode: "check_return", ExternalRef: "021000021234567 é",
 		}
 	})
 
@@ -93,10 +99,13 @@ var _ = Describe("Entry", func() {
 			Expect(text(full.Hash())).To(Equal(fullHash))
 		})
 
-		It("gives high numbers, and texts with capitals and spaces, their written-out hash", func() {
+		It("gives high numbers, the first and the last day, and texts with capitals and spaces, their written-out hash", func() {
 			payer.Seq, payer.AccountSeq, payer.Epoch = 1<<40+1, 1<<41+2, 1<<42+3
 			payer.Actor, payer.Channel, payer.RequestID = " Ann  Lee ", " Mobile ", " Req-1 "
 			payer.ReasonCode, payer.PolicyVersion = " Fee ", " V7 "
+			payer.TransactionCode, payer.ExternalRef = " Wire ", " Ref 9 "
+			payer.BusinessDate = time.Date(9999, time.December, 31, 0, 0, 0, 0, time.UTC)
+			payer.EffectiveDate = time.Date(1, time.January, 1, 0, 0, 0, 0, time.UTC)
 			Expect(text(payer.Hash())).To(Equal(wideHash))
 		})
 
@@ -104,6 +113,7 @@ var _ = Describe("Entry", func() {
 			long := every()
 			payer.Actor, payer.Channel, payer.RequestID = long, long, long
 			payer.ReasonCode, payer.PolicyVersion = long, long
+			payer.TransactionCode, payer.ExternalRef = long, long
 			Expect(text(payer.Hash())).To(Equal(everyHash))
 		})
 
@@ -135,11 +145,15 @@ var _ = Describe("Entry", func() {
 			Entry("the reversed transaction", func(e *ledger.Entry) { e.Reverses.UUID[15] ^= 1 }),
 			Entry("the time, by a microsecond", func(e *ledger.Entry) { e.PostedAt = e.PostedAt.Add(time.Microsecond) }),
 			Entry("the epoch", func(e *ledger.Entry) { e.Epoch++ }),
+			Entry("the business date", func(e *ledger.Entry) { e.BusinessDate = e.BusinessDate.AddDate(0, 0, 1) }),
+			Entry("the effective date", func(e *ledger.Entry) { e.EffectiveDate = e.EffectiveDate.AddDate(0, 0, 1) }),
 			Entry("the actor", func(e *ledger.Entry) { e.Actor = "x" }),
 			Entry("the channel", func(e *ledger.Entry) { e.Channel = "x" }),
 			Entry("the request", func(e *ledger.Entry) { e.RequestID = "x" }),
 			Entry("the reason", func(e *ledger.Entry) { e.ReasonCode = "x" }),
 			Entry("the policy", func(e *ledger.Entry) { e.PolicyVersion = "x" }),
+			Entry("the code of the transaction", func(e *ledger.Entry) { e.TransactionCode = "x" }),
+			Entry("the reference", func(e *ledger.Entry) { e.ExternalRef = "x" }),
 		)
 	})
 
@@ -157,6 +171,12 @@ var _ = Describe("Entry", func() {
 
 		It("gives the same hash in another time zone", func() {
 			full.PostedAt = full.PostedAt.In(time.FixedZone("east", 5*60*60+30*60))
+			Expect(text(full.Hash())).To(Equal(fullHash))
+		})
+
+		It("takes the day that a date shows, whatever its time and its time zone", func() {
+			full.BusinessDate = time.Date(2027, time.February, 1, 23, 59, 59, 999999999, time.FixedZone("west", -11*60*60))
+			full.EffectiveDate = time.Date(2026, time.December, 31, 0, 0, 1, 0, time.FixedZone("east", 14*60*60))
 			Expect(text(full.Hash())).To(Equal(fullHash))
 		})
 

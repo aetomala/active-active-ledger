@@ -53,7 +53,7 @@ var _ = Describe("SetUp", func() {
 	withSchema := func() {
 		withDatabase()
 		BeforeEach(func() {
-			Expect(Apply(ctx, owner)).To(Equal(2))
+			Expect(Apply(ctx, owner)).To(Equal(3))
 		})
 	}
 
@@ -194,11 +194,9 @@ var _ = Describe("SetUp", func() {
 
 			DescribeTable("refuses, and writes nothing,", func(more []string, real bool, want error) {
 				files := with(more...)
-				if real { // The real second file, then one that this program doesn't have
-					second, err := embedded.ReadFile("sql/0002_pruning.sql")
-					Expect(err).NotTo(HaveOccurred())
-					files["0002_pruning.sql"] = &fstest.MapFile{Data: second}
-					files["0003_more.sql"] = &fstest.MapFile{Data: []byte("SELECT 1")}
+				if real { // The real files, then one that this program doesn't have
+					files = upTo(3)
+					files["0004_more.sql"] = &fstest.MapFile{Data: []byte("SELECT 1")}
 				}
 				_, err := apply(ctx, owner, files)
 				Expect(err).NotTo(HaveOccurred())

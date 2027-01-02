@@ -464,7 +464,7 @@ There is no "in progress" state to get stuck in, because the key and the money c
 
 | The first request was | The late retry gets |
 |---|---|
-| Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (167 bytes a row, about 125 GB a year for each cell and copy), and compares the request hash. If that differs: `422`. It writes nothing |
+| Posted | The original result. The writer finds the `txn_id` in `transactions`, which is never pruned (174 bytes a row, about 130 GB a year for each cell and copy), and compares the request hash. If that differs: `422`. It writes nothing |
 | Declined | A new decision. The decline is gone, so the payment can go through |
 
 If the key was used with another payer in the meantime, both get `422` with `key_reused` for as long as that request's row exists.

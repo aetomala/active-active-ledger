@@ -279,6 +279,15 @@ var _ = Describe("Without a database", func() {
 			Expect(n).To(BeZero())
 		})
 
+		It("writes the day that a date shows, whatever its time zone, into the answer and the event", func() {
+			at := times{posted: time.Date(2027, time.January, 2, 3, 4, 5, 0, time.UTC),
+				business:  time.Date(2026, time.November, 27, 23, 30, 0, 0, time.FixedZone("west", -11*60*60)),
+				effective: time.Date(2026, time.October, 31, 0, 30, 0, 0, time.FixedZone("east", 14*60*60))}
+			const days = `"business_date":"2026-11-27","effective_date":"2026-10-31"`
+			Expect(postedBody(uuid.Nil, ledger.Transfer{}, at)).To(ContainSubstring(days))
+			Expect(eventPayload("USD", at, nil)).To(ContainSubstring(days))
+		})
+
 		It("connects once, and tries again only after a failure", func() {
 			results := []error{errNetwork, nil, nil}
 			calls := 0

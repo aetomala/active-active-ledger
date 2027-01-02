@@ -23,19 +23,34 @@ const (
 
 // ===== Rows =====
 
-// base is one valid cell — bucket 217, two customers' accounts, a clearing
-// account in the cell's own bucket, and one posting.
-const base = `
+// cellRows are the rows of a cell without a bank. The tables have been the same since
+// the first schema.
+const cellRows = `
 INSERT INTO cell_fence VALUES ('17', 1);
 INSERT INTO cell_owners (epoch, location) VALUES (1, 'A');
 INSERT INTO cell_counters VALUES ('seq', 1);
-INSERT INTO cell_buckets VALUES (0, 0), (217, 2), (4113, 1);
+INSERT INTO cell_buckets VALUES (0, 0), (217, 2), (4113, 1);`
+
+// oldRows are an account, a posting with one entry, and its key, in the form of the
+// first two schemas. They go after cellRows.
+const oldRows = `
+INSERT INTO accounts (id, tenant, customer, currency) VALUES (217000000000001, 'bank-x', 'c1', 'USD');
+INSERT INTO transactions VALUES (` + id1 + `, 'bank-x', 'posting', 5, 'USD', ` + hash + `, 1);
+INSERT INTO entries VALUES (1, ` + id1 + `, 217000000000001, 1, 5, 'USD', 5, 'posting', NULL, 1, now(), 'a', 'c', 'r', '', '', ` + hash + `, ` + hash + `);
+INSERT INTO idempotency VALUES ('bank-x', ` + id1 + `, ` + hash + `, ` + id1 + `, 201, '{}');`
+
+// base is one valid cell — bucket 217, a bank, two customers' accounts, a clearing
+// account in the cell's own bucket, and one posting.
+const base = cellRows + `
+INSERT INTO banks VALUES ('bank-x', '2027-01-29');
 INSERT INTO accounts (id, tenant, customer, currency) VALUES
   (217000000000001, 'bank-x', 'c1', 'USD'), (217000000000002, 'bank-x', 'c2', 'USD');
 INSERT INTO accounts (id, tenant, class, currency) VALUES (4113000000000001, 'bank-x', 'clearing', 'USD');
 INSERT INTO account_changes VALUES (217000000000001, 1, 'open', false, 1, now(), 'a', 'c', 'r');
-INSERT INTO transactions VALUES (` + id1 + `, 'bank-x', 'posting', 5, 'USD', ` + hash + `, 1);
-INSERT INTO entries VALUES (1, ` + id1 + `, 217000000000001, 1, 5, 'USD', 5, 'posting', NULL, 1, now(), 'a', 'c', 'r', '', '', ` + hash + `, ` + hash + `);
+INSERT INTO transactions (txn_id, tenant, kind, amount_minor, currency, request_hash, first_seq, business_date, effective_date)
+  VALUES (` + id1 + `, 'bank-x', 'posting', 5, 'USD', ` + hash + `, 1, '2027-01-29', '2027-01-29');
+INSERT INTO entries VALUES (1, ` + id1 + `, 217000000000001, 1, 5, 'USD', 5, 'posting', NULL, 1, now(), 'a', 'c', 'r', '', '', ` + hash + `, ` + hash + `,
+  '2027-01-29', '2027-01-29', '', '');
 INSERT INTO idempotency VALUES ('bank-x', ` + id1 + `, ` + hash + `, ` + id1 + `, 201, '{}');
 INSERT INTO outbox VALUES (1, ` + id1 + `, 'bank-x', 1, 'posted', ` + id1 + `, '{}', 1);`
 
@@ -45,18 +60,20 @@ var valid = map[string]map[string]string{
 	"cell_owners":   {"epoch": "2", "location": "'A'"},
 	"cell_counters": {"name": "'outbox_seq'", "last": "1"},
 	"cell_buckets":  {"bucket": "5"},
+	"banks":         {"tenant": "'bank-z'", "open_date": "'2027-01-29'"},
 	"accounts":      {"id": "217000000000009", "tenant": "'bank-x'", "customer": "'c9'", "currency": "'USD'"},
 	"account_changes": {"account_id": "217000000000001", "change_no": "2", "status": "'open'", "overdraft_allowed": "false",
 		"epoch": "1", "changed_at": "now()", "actor": "'a'", "channel": "'c'", "request_id": "'r'"},
 	"idempotency": {"tenant": "'bank-x'", "key": id2, "request_hash": hash, "status_code": "422", "response": "'{}'"},
 	"transactions": {"txn_id": id2, "tenant": "'bank-x'", "kind": "'posting'", "amount_minor": "1", "currency": "'USD'",
-		"request_hash": hash, "first_seq": "2"},
+		"request_hash": hash, "first_seq": "2", "business_date": "'2027-01-29'", "effective_date": "'2027-01-29'"},
 	"entries": {"seq": "2", "txn_id": id1, "account_id": "217000000000001", "account_seq": "2", "amount_minor": "-5",
 		"currency": "'USD'", "balance_after": "0", "kind": "'posting'", "epoch": "1", "posted_at": "now()", "actor": "'a'",
-		"channel": "'c'", "request_id": "'r'", "prev_hash": hash, "hash": hash},
+		"channel": "'c'", "request_id": "'r'", "prev_hash": hash, "hash": hash, "business_date": "'2027-01-29'",
+		"effective_date": "'2027-01-29'", "transaction_code": "''", "external_ref": "''"},
 	"outbox": {"outbox_seq": "2", "event_id": id2, "tenant": "'bank-x'", "tenant_seq": "2", "kind": "'posted'", "txn_id": id1,
 		"payload": "'{}'", "epoch": "1"},
-	"schema_migrations": {"version": "3", "name": "'0003_more'", "sha256": hash},
+	"schema_migrations": {"version": "4", "name": "'0004_more'", "sha256": hash},
 }
 
 // row returns an INSERT of the valid row of table. In changes, each column name
@@ -95,6 +112,10 @@ var columns = map[string][]string{
 	"cell_buckets": {
 		"bucket integer NOT NULL",
 		"last_account bigint NOT NULL DEFAULT 0",
+	},
+	"banks": {
+		"tenant text NOT NULL",
+		"open_date date NOT NULL",
 	},
 	"accounts": {
 		"id bigint NOT NULL",
@@ -138,6 +159,8 @@ var columns = map[string][]string{
 		"request_hash bytea NOT NULL",
 		"first_seq bigint NOT NULL",
 		"created_at timestamp with time zone NOT NULL DEFAULT now()",
+		"business_date date NOT NULL",
+		"effective_date date NOT NULL",
 	},
 	"entries": {
 		"seq bigint NOT NULL",
@@ -158,6 +181,10 @@ var columns = map[string][]string{
 		"policy_version text NOT NULL DEFAULT ''::text",
 		"prev_hash bytea NOT NULL",
 		"hash bytea NOT NULL",
+		"business_date date NOT NULL",
+		"effective_date date NOT NULL",
+		"transaction_code text NOT NULL",
+		"external_ref text NOT NULL",
 	},
 	"outbox": {
 		"outbox_seq bigint NOT NULL",
@@ -238,7 +265,7 @@ var _ = Describe("Tables", func() {
 	BeforeEach(func() {
 		ctx, cancel = context.WithTimeout(context.Background(), waitLimit)
 		name := newDatabase(ctx, database)
-		Expect(Apply(ctx, connect(ctx, ownerLogin, name))).To(Equal(2))
+		Expect(Apply(ctx, connect(ctx, ownerLogin, name))).To(Equal(3))
 		admins, writer = connect(ctx, "", name), connect(ctx, writeLogin, name)
 		run(ctx, admins, base)
 	})
@@ -257,6 +284,9 @@ var _ = Describe("Tables", func() {
 				`cell_buckets: cell_buckets_bucket_check CHECK (((bucket >= 0) AND (bucket <= 4159)))`,
 				`cell_buckets: cell_buckets_last_account_check CHECK (((last_account >= 0) AND (last_account <= '999999999999'::bigint)))`,
 				`cell_buckets: cell_buckets_pkey PRIMARY KEY (bucket)`,
+				`banks: banks_open_date_check CHECK (((open_date >= '0001-01-01'::date) AND (open_date <= '9999-12-31'::date)))`,
+				`banks: banks_pkey PRIMARY KEY (tenant)`,
+				`accounts: account_bank FOREIGN KEY (tenant) REFERENCES banks(tenant)`,
 				`accounts: accounts_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text))`,
 				`accounts: accounts_status_check CHECK ((status = ANY (ARRAY['open'::text, 'frozen'::text, 'closed'::text])))`,
 				`accounts: account_number CHECK (((id % '1000000000000'::bigint) > 0))`,
@@ -273,11 +303,13 @@ var _ = Describe("Tables", func() {
 				`transactions: transactions_amount_minor_check CHECK ((amount_minor > 0))`,
 				`transactions: transactions_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text))`,
 				`transactions: transactions_request_hash_check CHECK ((octet_length(request_hash) = 32))`,
+				`transactions: transaction_dates CHECK ((effective_date <= business_date))`,
 				`transactions: transactions_pkey PRIMARY KEY (txn_id)`,
 				`entries: entries_amount_minor_check CHECK ((amount_minor <> 0))`,
 				`entries: entries_currency_check CHECK ((currency ~ '^[A-Z]{3}$'::text))`,
 				`entries: entries_prev_hash_check CHECK ((octet_length(prev_hash) = 32))`,
 				`entries: entries_hash_check CHECK ((octet_length(hash) = 32))`,
+				`entries: entry_dates CHECK ((effective_date <= business_date))`,
 				`entries: entries_pkey PRIMARY KEY (seq)`,
 				`entries: entries_account_id_account_seq_key UNIQUE (account_id, account_seq)`,
 				`entries: entries_txn_id_fkey FOREIGN KEY (txn_id) REFERENCES transactions(txn_id)`,
@@ -315,6 +347,7 @@ var _ = Describe("Tables", func() {
 				"cell_owners SELECT", "cell_owners INSERT",
 				"cell_counters SELECT", "cell_counters INSERT", "cell_counters UPDATE last",
 				"cell_buckets SELECT", "cell_buckets UPDATE last_account",
+				"banks SELECT", "banks INSERT", "banks UPDATE open_date",
 				"accounts SELECT", "accounts INSERT", "accounts UPDATE balance_minor", "accounts UPDATE account_seq",
 				"accounts UPDATE overdraft_allowed", "accounts UPDATE status",
 				"account_changes SELECT", "account_changes INSERT",
@@ -341,6 +374,8 @@ var _ = Describe("Tables", func() {
 				SELECT * FROM unnest(ARRAY['seq', 'tenant_seq/bank-x'], ARRAY[2, 1]::bigint[])
 				ON CONFLICT (name) DO UPDATE SET last = excluded.last`),
 			Entry("give out an account number", "UPDATE cell_buckets SET last_account = 3 WHERE bucket = 217"),
+			Entry("open a bank", row("banks")),
+			Entry("close a day of a bank", "UPDATE banks SET open_date = '2027-02-01' WHERE tenant = 'bank-x' AND open_date = '2027-01-29' AND open_date < '2027-02-01'"),
 			Entry("open an account", row("accounts")),
 			Entry("change an account", account("balance_minor = 5, account_seq = 2, overdraft_allowed = true, status = 'frozen'")),
 			Entry("record a change to an account", row("account_changes")),
@@ -378,6 +413,14 @@ var _ = Describe("Tables", func() {
 			Entry(nil, "cell_buckets_bucket_check", "23514", row("cell_buckets", "bucket", "4160")),
 			Entry(nil, "cell_buckets_last_account_check", "23514", row("cell_buckets", "last_account", "-1")),
 			Entry(nil, "cell_buckets_last_account_check", "23514", row("cell_buckets", "last_account", "1000000000000")),
+			Entry(nil, "banks_pkey", "23505", row("banks", "tenant", "'bank-x'")),
+			Entry(nil, "banks_open_date_check", "23514", row("banks", "open_date", "'infinity'")),
+			Entry(nil, "banks_open_date_check", "23514", row("banks", "open_date", "'-infinity'")),
+			Entry(nil, "banks_open_date_check", "23514", row("banks", "open_date", "'0001-12-31 BC'")),
+			Entry(nil, "banks_open_date_check", "23514", "UPDATE banks SET open_date = '10000-01-01'"),
+			Entry(nil, "account_bank", "23503", row("accounts", "tenant", "'bank-y'")),
+			Entry(nil, "account_bank", "23503", row("accounts", "tenant", "'Bank-X'")),
+			Entry(nil, "account_bank", "23503", "DELETE FROM banks"),
 			Entry(nil, "accounts_pkey", "23505", row("accounts", "id", "217000000000001")),
 			Entry(nil, "accounts_bucket_fkey", "23503", row("accounts", "id", "218000000000001")),
 			Entry(nil, "account_number", "23514", row("accounts", "id", "-5")),
@@ -401,6 +444,8 @@ var _ = Describe("Tables", func() {
 			Entry(nil, "transactions_amount_minor_check", "23514", row("transactions", "amount_minor", "0")),
 			Entry(nil, "transactions_currency_check", "23514", row("transactions", "currency", "'US'")),
 			Entry(nil, "transactions_request_hash_check", "23514", row("transactions", "request_hash", "'short'")),
+			Entry(nil, "transaction_dates", "23514", row("transactions", "effective_date", "'2027-01-30'")),
+			Entry(nil, "entry_dates", "23514", row("entries", "effective_date", "'2027-01-30'")),
 			Entry(nil, "entries_pkey", "23505", row("entries", "seq", "1")),
 			Entry(nil, "entries_txn_id_fkey", "23503", row("entries", "txn_id", id2)),
 			Entry(nil, "entries_account_id_fkey", "23503", row("entries", "account_id", "217000000000008")),
@@ -468,6 +513,9 @@ var _ = Describe("Tables", func() {
 			Entry(nil, "UPDATE cell_buckets SET bucket = 5"),
 			Entry(nil, "DELETE FROM cell_buckets"),
 			Entry(nil, "TRUNCATE cell_buckets"),
+			Entry(nil, "UPDATE banks SET tenant = 'bank-y'"),
+			Entry(nil, "DELETE FROM banks"),
+			Entry(nil, "TRUNCATE banks"),
 			Entry(nil, account("id = 217000000000003")),
 			Entry(nil, account("tenant = 'bank-y'")),
 			Entry(nil, account("customer = 'c2'")),
@@ -513,6 +561,10 @@ var _ = Describe("Tables", func() {
 			Entry("the same key from another bank", row("idempotency", "key", id1, "tenant", "'bank-y'")),
 			Entry("the same tenant_seq from another bank", row("outbox", "tenant_seq", "1", "tenant", "'bank-y'")),
 			Entry("the smallest amount", row("transactions")),
+			Entry("the first day that a bank can have", row("banks", "open_date", "'0001-01-01'")),
+			Entry("the last one", row("banks", "open_date", "'9999-12-31'")),
+			Entry("a transaction that counts from an earlier day", row("transactions", "effective_date", "'2026-12-31'")),
+			Entry("an entry that counts from an earlier day", row("entries", "effective_date", "'2026-12-31'")),
 			Entry("a debit", row("entries")),
 		)
 	})
