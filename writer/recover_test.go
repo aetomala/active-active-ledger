@@ -498,6 +498,8 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Expect(w.Err()).To(MatchError(ErrHistory))
 			Expect(r.count("batch_refused_total")).To(Equal(1))
 			Expect(outcomes()).To(BeEmpty())
+			_, _, spans := r.all()
+			Expect(spans).To(ContainElement("writer.recover error 17A"))
 		},
 			Entry("with a counter that is higher", refused, "UPDATE cell_counters SET last = 2 WHERE name = 'tenant_seq/bank-b'"),
 			Entry("with a counter that is higher, after a batch that committed", answerLost, "UPDATE cell_counters SET last = 2 WHERE name = 'tenant_seq/bank-b'"),
@@ -519,6 +521,22 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 		},
 			Entry("for a newer epoch", ErrFenced, "UPDATE cell_fence SET epoch = epoch + 1"),
 			Entry("for a changed cell", ErrHistory, "INSERT INTO cell_counters VALUES ('tenant_seq/bank-c', 1)"),
+		)
+
+		DescribeTable("names the error of the commit too when another error ends the writer", func(sql string, want error, text string) {
+			w := run(designLimits())
+			n.next(behind(strings.ReplaceAll(sql, "this_database", name)), refused)
+			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal(unavailable))
+			Eventually(ctx, w.Done()).Should(BeClosed())
+			Expect(w.Err()).To(And(MatchError(want), Not(MatchError(ErrCommit))))
+			lines, _, spans := r.all()
+			Expect(lines).To(ContainElement("ERROR the writer has ended by itself [cell 17 error " + text +
+				", when it looked for a commit with: the outcome of a commit is unknown: write failed: the network is gone]"))
+			Expect(spans).To(ContainElement("writer.recover error 17A"))
+		},
+			Entry("for a newer epoch", "UPDATE cell_fence SET epoch = epoch + 1", ErrFenced, "a newer epoch exists: 2, and this writer has 1"),
+			Entry("for foreign keys that are off", "ALTER ROLE "+testutil.WriteLogin+" IN DATABASE this_database SET session_replication_role = replica",
+				ErrReplication, "session_replication_role isn't origin: replica"),
 		)
 
 		DescribeTable("ends the writer when the cell changes between the commit and the search", func(f fate, sql string, want error, pages int) {
@@ -745,6 +763,20 @@ SELECT 'bank-a', gen_random_uuid(), sha256(''), 422, '{}', now() - interval '721
 			Eventually(ctx, w.Done()).Should(BeClosed())
 			Expect(failed()).To(Equal(2))
 			Eventually(ctx, func() int { return testutil.Read[int](ctx, db, sessions) }, time.Second).Should(Equal(0))
+		})
+
+		It("gives a statement a limit also when no time is left", func() {
+			conn, err := connect(ctx, c.Connection)
+			Expect(err).NotTo(HaveOccurred())
+			defer func() { _ = conn.Close(ctx) }()
+			for _, left := range []time.Duration{time.Microsecond, 0, -time.Second} {
+				tx, err := begin(ctx, conn)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(limitStatements(ctx, tx, left)).To(Succeed())
+				_, err = tx.Exec(ctx, "SELECT pg_sleep(0.2)")
+				Expect(testutil.Code(err)).To(Equal("57014"), left.String())
+				Expect(tx.Rollback(ctx)).To(Succeed())
+			}
 		})
 
 		DescribeTable("ends at once with an error that can't go away, and logs it", func(sql, text string) {

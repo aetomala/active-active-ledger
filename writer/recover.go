@@ -73,7 +73,7 @@ func (w *Writer) resolve(ctx context.Context, b *batch, err error) error {
 		span.SetStatus(observability.StatusError, lookErr.Error())
 		switch {
 		case errors.Is(lookErr, ErrFenced), errors.Is(lookErr, ErrReplication):
-			return lookErr
+			return fmt.Errorf("%w, when it looked for a commit with: %s", lookErr, err) // Without ErrCommit, because this ended the writer
 		case errors.Is(lookErr, ErrHistory):
 			w.metrics.IncrementCounter(metricRefused, w.labels)
 			return lookErr
