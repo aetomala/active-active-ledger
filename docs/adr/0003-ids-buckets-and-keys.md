@@ -1,6 +1,6 @@
 # ADR-0003: Transaction IDs, account numbers and keys
 
-**Status:** Accepted
+**Status:** Accepted. [ADR-0006](0006-dates-and-references.md) adds four fields to the hash
 **Date:** 2026-12-27
 
 ## Context

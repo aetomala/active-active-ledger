@@ -1,6 +1,6 @@
 # Ledger design
 
-**Status:** §2, §3 and §5 are ready to build step 0 from. The later parts have known problems, listed by step in §15. **Date:** 2026-12-28.
+**Status:** §2, §3 and §5 are ready to build step 0 from. The later parts have known problems, listed by step in §15. **Date:** 2027-01-02.
 
 A bank ledger that starts as one small part in one place and grows, step by step, until two cloud providers take writes at the same time. Each account always has exactly one writer. At every step the bank has a ledger that is correct and can be run.
 
@@ -20,13 +20,14 @@ Decisions are in [`docs/adr/`](../adr/), measurements in [`probes/`](../../probe
 **What it does**
 
 - Posts double-entry transfers between accounts of one bank. Many banks (tenants) can share the ledger.
-- Rejects a debit that would take an account below zero, unless the account allows it or is a clearing account (§7).
+- Rejects a debit that would take an account below its limit, which is zero unless the bank agreed to an overdraft. Two exceptions: a debit that the bank has to record because it has already happened (§5.8), and a clearing account (§7).
+- Says for every entry which business day it belongs to, and from which day it counts for the customer (§5.7).
 - Gives every request exactly one result, however often the client retries within 30 days (§5.2).
 - Keeps an audit trail that can't be changed without anyone noticing.
 - Tells other systems about every committed posting, and never misses one.
 - Survives the loss of a server, then a zone, then a whole provider, depending on the step.
 
-**What it doesn't do:** foreign exchange, interest, a second metro, and payments to other banks. An external payment is a transfer to a settlement account here. Its own process then follows it to the outside.
+**What it doesn't do:** foreign exchange, interest, loans as a product, the general ledger, a second metro, and payments to other banks. It gives those systems what they need: the dates, the product of each account, and debits by the bank. **Holds belong to the ledger** and aren't designed yet (§15). An external payment is a transfer to a settlement account here. Its own process then follows it to the outside.
 
 **Targets**
 
@@ -66,6 +67,7 @@ A rule holds from the step where its parts exist, and no later step may break it
 | **R14** | Nothing leaves a cell before its commit is confirmed: no answer, no event, no delivery | 0 |
 | **R15** | Every key, transaction, account and transfer belongs to one bank | 0 |
 | **R16** | A copy refuses a command whose epoch is lower than the highest it has obeyed | 1 |
+| **R17** | Every entry has a business date, and a day that a bank has closed never gets another entry | 0 |
 
 **What "done" means at step 0:** the posting is on one disk. Losing that disk loses it. R6 ends that at step 1.
 
@@ -145,13 +147,13 @@ flowchart LR
 | **Gateway** | Checks identity and limits, finds the cell from the account number, forwards the request | 2 |
 | **Verifiers** | Recompute chains and totals on every copy (§8) | 2 |
 
-**The token says who, the account number says where.** A signed token (JWT) names the bank, the customer and the allowed request types. It isn't used for routing: it can't name the payee's cell, files and partner requests don't carry one for each customer, and it would be out of date after a bucket moves. The writer checks that the account belongs to the bank and the customer in the token, so a wrong number can reach a cell but not move money.
+**The token says who, the account number says where.** A signed token (JWT) names the bank, the customer and the allowed request types. It isn't used for routing: it can't name the payee's cell, files and partner requests don't carry one for each customer, and it would be out of date after a bucket moves. The writer checks that the account belongs to the bank in the token, and to the customer if it names one, so a wrong number can reach a cell but not move money.
 
 Identity, keys and the edge in front of the gateways are named here as interfaces, not products. From step 3 none of them may depend on a single provider, or that provider comes back as a hidden single point of failure.
 
 ### 3.3 Data in a cell
 
-One PostgreSQL instance holds one cell. This is the schema of step 0. Later steps mostly add tables. What they are known to change is in §15 and in [`migration.md` §4](migration.md#4-what-the-databases-need).
+One PostgreSQL instance holds one cell. This is the first file of the schema. A merged file never changes (§3.4), so later files stand where they are explained: the index for pruning in §5.3, the dates and references in §5.7, and in §5.8 the overdraft limit, which replaces `overdraft_allowed`, and the status `debits_blocked`. Later steps mostly add tables. What they are known to change is in §15 and in [`migration.md` §4](migration.md#4-what-the-databases-need).
 
 ```sql
 -- One row. Only a new owner or a schema upgrade (§3.4) raises the epoch.
@@ -279,6 +281,7 @@ CREATE TABLE outbox (
 - `accounts.bucket` makes the database refuse an account that belongs to another cell (R1).
 - `UNIQUE (account_id, account_seq)` is a second line of defense. If two writers ever got past the fence, their numbers would collide here. Don't drop it for speed.
 - Every event has a `txn_id`. An event without a transaction builds one, UUIDv5 of the cell, the bank and its cause.
+- `customer` is the party that owns the account. That can be a person, a couple or a company. The identity system decides who may act for it, and `actor` records who did.
 - An entry always moves money. A marker, such as the end of a statement period, isn't an entry.
 
 **Two roles.** Neither can log in. A deployment creates its own logins and makes them members of one role.
@@ -344,15 +347,16 @@ Takeover comes before many cells because it is the riskiest part, and one cell i
 
 ### Step 0: one cell
 
-**Build:** the API, the batch loop, the schema of §3.3, the hash chain and outbox rows. Every writer raises the epoch when it starts (§5.4). No lease, no copies and no relay, so outbox rows wait to be published.
+**Build:** the API, the batch loop, the schema of §3.3, §5.7 and §5.8, the hash chain, outbox rows, and holds. Every writer raises the epoch when it starts (§5.4). No lease, no copies and no relay, so outbox rows wait to be published.
 
 **Done when**
 
 - [x] An old epoch can't write: [P-2](../../probes/p2-fence/RESULT.md).
 - [x] A batch is cheap enough, on a test schema: [P-3](../../probes/p3-batch-cost/RESULT.md).
-- [ ] The same on the schema of §3.3, starting from empty tables.
+- [ ] The same on the whole schema, starting from empty tables.
 - [x] An unknown commit can be resolved: [P-5](../../probes/p5-unknown-commit/RESULT.md).
 - [ ] The writer does all of this in its own code, not only in a probe.
+- [ ] A returned check posts without funds, and the customer can't spend afterwards. A closed day gets no entry.
 - [ ] Under load, with the writer killed, PostgreSQL restarted, or an old writer left running next to a new one: every key has one answer that matches the tables, no number is missing, and no valid payment gets a stored refusal.
 
 ### Step 1: takeover
@@ -413,19 +417,19 @@ POST /v1/transfers        Idempotency-Key: <UUID>
 | `400` | The request can't be read or breaks a limit. Nothing is stored, and the key can be used again |
 | `422` | Declined, or the key was used before with a different request. Final for this key, for 30 days |
 | `421` | This writer doesn't own the account. The gateway refreshes its map and retries |
-| `503` | Try again with the **same** key. The outcome may be unknown |
+| `503` | Try again with the **same** key. The outcome may be unknown. With `payer_short` or `day_not_open` it is known: nothing was posted or stored (§5.7, §5.8) |
 
-"The same body" means the same JSON value. The order of its fields can differ. The body of `201` has `transaction_id`, `from_account`, `to_account`, `amount_minor`, `currency` and `posted_at`, a text in UTC with six decimals. It has no balance, because it must be possible to build it again after 30 days (§5.2). The body of `422` is `{"error": "<reason>"}`, with the first reason that applies: `payer_not_found`, `key_reused`, `payee_not_found`, `payer_not_open`, `payee_not_open`, `currency_mismatch`, `insufficient_funds`, `balance_limit`. An account of another bank or customer counts as not found.
+"The same body" means the same JSON value. The order of its fields can differ. The body of `201` has `transaction_id`, `from_account`, `to_account`, `amount_minor`, `currency`, `posted_at`, a text in UTC with six decimals, and `business_date` and `effective_date`, texts like `2027-01-29`. It has no balance, because it must be possible to build it again after 30 days (§5.2). The body of `422` is `{"error": "<reason>"}`, with the first reason that applies: `payer_not_found`, `key_reused`, `payee_not_found`, `reason_missing`, `reversed_not_found`, `reversal_mismatch`, `already_reversed`, `payer_not_open`, `payee_not_open`, `currency_mismatch`, `insufficient_funds`, `balance_limit`. The list can grow. An account of another bank or customer counts as not found, and so does the bank's own account as the payer of a forced debit. A customer whose debits are blocked gets `payer_not_open`. Two reasons come with `503` and aren't stored: `day_not_open` is checked right after `key_reused`, because everything after it is decided on that day, and `payer_short` takes the place of `insufficient_funds` for the bank's own accounts.
 
-**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. The key isn't all zeros. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. A balance can't pass 2^53 − 1 in either direction.
+**Checked before the queue,** with `400` and nothing stored: every text is UTF-8 without a zero byte and has at most 255 bytes. The bank, the actor, the channel, the request ID and a customer aren't empty. The key isn't all zeros. An amount is between 1 and 2^53 − 1, the currency is in the list (§5.6), and payer and payee differ. The fields fit the request type (§5.8), and an effective date is a real date like `2027-01-29`. A balance can't pass 2^53 − 1 in either direction.
 
-`GET /v1/accounts/{id}/balance` returns the balance and the time it is from.
+`GET /v1/accounts/{id}/balance` returns two balances, `ledger` and `available`, and the time they are from. `ledger` is what has posted. `available` is that without what is held, so they are equal until holds exist.
 
-**Who is asking.** The bank and the customer come from the verified token, never from the body. The writer refuses a transfer if the payer's account isn't theirs, or if either account belongs to another bank (R15). That holds for a repeat too, before it gets the stored answer. A request without a customer can debit only the bank's own accounts, and no other request can.
+**Who is asking.** The bank and the customer come from the verified token, never from the body. The writer refuses a transfer if the payer's account isn't theirs, or if either account belongs to another bank (R15). That holds for a repeat too, before it gets the stored answer. A request without a customer comes from the bank. It can debit any account of that bank, and only such a request can debit the bank's own accounts (§5.8).
 
-**Accounts** are batch items too, with a key like any other request. An item opens an account in a given bucket, or changes its status or its overdraft. Each writes a row to `account_changes`. A closed account has a balance of zero, and a frozen or closed one takes no postings.
+**Accounts** are batch items too, with a key like any other request. An item opens an account in a given bucket, or changes its status, its product or its overdraft limit. Each writes a row to `account_changes`. A closed account has a balance of zero, and a frozen or closed one takes no postings. One with blocked debits still takes credits (§5.8). Opening a bank in the cell, with its first open day, and closing a day are batch items as well (§5.7).
 
-**Where the first money comes from:** a settlement account of the bank with `overdraft_allowed`. Its balance below zero is what the bank has put in.
+**Where the first money comes from:** a settlement account of the bank with an overdraft limit. Its balance below zero is what the bank has put in.
 
 ### 5.2 One key, one result
 
@@ -441,7 +445,7 @@ txnID := uuid.NewSHA1(uuid.NameSpaceOID, []byte(tenant+"/"+payer+"/"+key))
 
 For a request that moves no money, the account it is about takes the payer's place.
 
-**The request hash** covers the parsed fields, not the bytes that arrived, so fields in another order don't look like another request. It is SHA-256 over the request type, `from_account`, `to_account`, `amount_minor` and `currency`, encoded as in §5.6. The type is the text `transfer`, and an account is a text in decimal. Every other request type has its own text and its own list of fields.
+**The request hash** covers the parsed fields, not the bytes that arrived, so fields in another order don't look like another request. It is SHA-256 over the request type, `from_account`, `to_account`, `amount_minor` and `currency`, encoded as in §5.6. The type is the text `transfer`, and an account is a text in decimal. For `bank_transfer` and `forced_debit` (§5.8) the type is that text, and five more texts follow: `effective_date`, `transaction_code`, `external_ref`, `reason_code` and `reverses`, each empty if the request doesn't have it. Every other request type has its own text and its own list of fields.
 
 | What happened before the retry | What the retry gets |
 |---|---|
@@ -451,6 +455,7 @@ For a request that moves no money, the account it is about takes the payer's pla
 | The writer died with it | Nothing was committed, so it runs once on the new owner |
 | The commit's outcome is unknown | `503` until the writer knows (§5.5). Then the stored answer if it committed, or it runs once |
 | It was declined | The same decline |
+| It got `503` with `payer_short` or `day_not_open` | Nothing was stored, so it is decided again |
 | The key came with another request | `422`, and nothing posts |
 
 There is no "in progress" state to get stuck in, because the key and the money commit together (R4).
@@ -469,10 +474,10 @@ If the key was used with another payer in the meantime, both get `422` with `key
 The writer gathers up to 50 items or 5 ms, whichever comes first, and commits them as one transaction:
 
 1. Read the fence and compare the epoch.
-2. Read every key, and every account. For a key without a row, look for its `txn_id` in `transactions`.
-3. Decide each item in memory, in order. A decline writes only its key row.
+2. Read every key, every account, and the open day of each bank. For a key without a row, look for its `txn_id` in `transactions`.
+3. Decide each item in memory, in order. A decline writes only its key row. An item that gets `503` with a reason writes nothing.
 4. Assign `seq`, `account_seq`, `outbox_seq` and `tenant_seq`, and compute the hash chain. Only items that post get numbers. The payer's entry comes before the payee's.
-5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet. A counter only goes up, and an account changes only if its balance and `account_seq` are still those of step 2. Check that every row was written: a missing one stops the writer, like a constraint.
+5. Write each table with one array insert, then the counters. Insert a counter that doesn't exist yet. A counter only goes up, and an account changes only if its balance, its floor and its `account_seq` are still those of step 2. Check that every row was written: a missing one stops the writer, like a constraint.
 6. Commit, and wait for one confirming copy (from step 1).
 
 Batches commit one after another. That is what makes gap-free numbers and a hash chain cheap: no lock is held across commits, and overdraft checks see the latest balance. The isolation level is `READ COMMITTED`, which is enough because only one writer passes the fence. The writer keeps the counters and the chain head in memory. It reads them once after it has raised the fence, and compares them with the tables during §5.5.
@@ -481,7 +486,7 @@ Batches commit one after another. That is what makes gap-free numbers and a hash
 
 | Error | What the writer does |
 |---|---|
-| `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. This is the **only** error that becomes a customer's answer |
+| `balance_floor` | Runs the items again one by one, and stores the refusal under the key of the item that caused it. If the payer is the bank's own account, that item gets `payer_short` instead, and nothing is stored. This is the **only** error that becomes a customer's answer |
 | Any other constraint, such as a number that is already used | Stops. The writer's own state is wrong, so this says nothing about the customer. It answers `503`, stores nothing and exits. The next start raises the epoch and reads the tables again |
 | A timeout, a full disk, a lost connection before `COMMIT`, or an unknown commit that turns out not to have happened (§5.5) | Answers `503` and stores nothing. After three in a row the writer exits. A committed batch of requests resets the count |
 | Any other error | Stops, like any other constraint. A text that PostgreSQL can't store never gets here, because it is checked before the queue (§5.1) |
@@ -531,12 +536,12 @@ The `COMMIT` has a 1 s limit of its own and is never cancelled by a shutdown. If
    ```
 
 2. Compare the epoch. If it is another one, stop, as in §5.4. A newer writer can have stored the same key, so the tables no longer say what became of this batch.
-3. **The tables decide.** Look for the key row of the batch's first new key. Every new key gets a row, posted or declined. If the row is there, the batch committed. If not, it didn't. A batch of repeats and a pruning have no new key, and then there is nothing to look for.
+3. **The tables decide.** Look for the first key row that the batch wrote. Every new key gets a row, posted or declined, unless its answer is `503`. If the row is there, the batch committed. If not, it didn't. A batch without a new row, such as one of repeats, and a pruning have nothing to look for.
 4. Read the counters and the chain head again. They must be exactly those after the batch if it committed, and otherwise those before it. Anything else stops the writer.
 5. Roll back, because nothing was changed.
 6. *From step 1:* read the primary's WAL position, and wait up to 5 s until a confirming copy has flushed past it. If none does, give the lease back.
 
-Then it carries on. A batch that committed resets the count of failures (§5.3), and one that didn't adds to it. A pruning and a batch without a new key do neither.
+Then it carries on. A batch that committed resets the count of failures (§5.3), and one that didn't adds to it. A pruning and a batch without a new key row do neither.
 
 **Why not `pg_xact_status`.** After PostgreSQL restarts, it can fail with "transaction ID is in the future", or answer for another transaction that got the same ID. And the writer may not end a session that is still open: `ledger_writer` has no right to. PostgreSQL ends it after 2 s without a statement.
 
@@ -580,16 +585,148 @@ Amounts are integers in the currency's minor unit, never floats. The number of d
 | 7 | `balance_after` | Integer |
 | 8 | `kind`, `reverses` | Text. `reverses` is written like `txn_id`, and `NULL` is an empty text |
 | 9 | `posted_at` | Integer: microseconds since 1970, UTC. A finer time is cut, not rounded, before it is hashed and stored |
-| 10 | `epoch` | Integer |
-| 11 | `actor`, `channel`, `request_id`, `reason_code`, `policy_version` | Text |
+| 10 | `business_date`, `effective_date` | Text, like `2027-01-29` |
+| 11 | `epoch` | Integer |
+| 12 | `actor`, `channel`, `request_id`, `reason_code`, `policy_version`, `transaction_code`, `external_ref` | Text |
 
 An **integer** is 8 bytes, big-endian, two's complement. A **text** is its length in bytes as an integer, then its UTF-8 bytes.
 
-At step 0 `kind` is always `posting`, in `entries` and in `transactions`. A later step adds its own kinds.
+At step 0 `kind` is `posting` or `forced_debit` (§5.8), in `entries` and in `transactions`. A later step adds its own kinds.
 
 The hash has no version. If a later step needs another field, the new format starts at a recorded `seq` in each cell, and older entries keep this one.
 
 The chain covers entries only. It doesn't show a change to an account's bank or customer (§15).
+
+### 5.7 Dates and references
+
+**An example.** A bill is paid on Friday at 16:59 and written at 17:01. `posted_at` says when it was written. Two dates say which day it counts for:
+
+| Field | Meaning | Set by |
+|---|---|---|
+| `business_date` | The day in the bank's books | The writer, from the bank's open day |
+| `effective_date` | The day from which it counts for the customer, such as for interest | A request of the bank (§5.8). Otherwise it is the business date |
+
+Both entries of a transaction have the same two dates. They are also in `transactions`, because the answer has to be built again after 30 days (§5.2).
+
+```sql
+-- One row for each bank in the cell, with the day that is open in its books.
+CREATE TABLE banks (
+  tenant    TEXT PRIMARY KEY,
+  open_date DATE NOT NULL CHECK (open_date BETWEEN '0001-01-01' AND '9999-12-31')
+);
+GRANT SELECT, INSERT, UPDATE (open_date) ON banks TO ledger_writer;
+
+-- No account without a bank, so no entry without an open day.
+ALTER TABLE accounts ADD CONSTRAINT account_bank FOREIGN KEY (tenant) REFERENCES banks;
+
+-- No defaults: this fails in a cell that already has transactions or entries.
+ALTER TABLE transactions
+  ADD COLUMN business_date  DATE NOT NULL,
+  ADD COLUMN effective_date DATE NOT NULL,
+  ADD CONSTRAINT transaction_dates CHECK (effective_date <= business_date);
+ALTER TABLE entries
+  ADD COLUMN business_date    DATE NOT NULL,
+  ADD COLUMN effective_date   DATE NOT NULL,
+  ADD COLUMN transaction_code TEXT NOT NULL,
+  ADD COLUMN external_ref     TEXT NOT NULL,
+  ADD CONSTRAINT entry_dates CHECK (effective_date <= business_date);
+```
+
+**Closing a day** is a batch item, alone in its batch, because every other batch reads the open day at its start:
+
+```sql
+-- $2 is the day to close, $3 the next one. No changed row: another day is open, and nothing happens.
+UPDATE banks SET open_date = $3 WHERE tenant = $1 AND open_date = $2 AND open_date < $3;
+```
+
+- A day never opens again (R17). The statement ensures that, not a constraint: the writer may set any date.
+- The calendar and the cutoff are the bank's. The ledger only knows which day is open.
+- **Close a day some minutes after the cutoff.** A payment that arrived just before it, and was delayed by a takeover, then still counts for that day. So does one that arrives in those minutes.
+- How far back an effective date may be is the bank's policy, and the ledger sets no limit. It is never later than the business date. An item for a day that isn't open yet gets `503` with `day_not_open`, and nothing is stored: tomorrow the same item is fine.
+
+**What an entry says about itself.** All of these are in the hash, so none can be corrected later. An empty text means that nobody gave one.
+
+| Field | Example | Rule |
+|---|---|---|
+| `kind` | `posting` | The ledger's own word for what it did |
+| `transaction_code` | `check_return` | What it was, from the bank's own list. The ledger doesn't interpret it |
+| `external_ref` | The trace number of an ACH item | Finds the item outside. Never a name or free text, because an entry can't be deleted |
+| `reason_code` | `court_order` | Why |
+| `reverses` | A transaction's ID | This one takes that one back (§5.8) |
+
+### 5.8 What the bank may post
+
+A bank also has to record what has already happened outside. **An example:** Cara deposits a check for 1,000 and spends 900. Then the check comes back. Her balance has to be −900, although she has only 100.
+
+| Request type | Who | Debits | Checks the funds |
+|---|---|---|---|
+| `transfer` | A customer | Their own accounts | Yes |
+| `bank_transfer` | The bank | Any account of that bank | Yes |
+| `forced_debit` | The bank | A customer's account of that bank | **No** |
+
+- The token names the types that it allows (§3.2). A `transfer` always has a customer, and the other two never do. Anything else gets `400`.
+- The last two can also have `effective_date`, `transaction_code`, `external_ref`, `reason_code` and `reverses`. In a `transfer` these get `400`.
+- A debit of a customer's account by the bank needs a `reason_code`.
+- The entries and the transaction of a forced debit have the kind `forced_debit`. The others have `posting`.
+- A forced debit on a frozen or closed account is declined. The bank then debits its own account for unposted items, with a new key. The ledger doesn't do that by itself, because the payer is part of the transaction's ID.
+
+**A reversal** names a transaction of the same bank in this cell. It has the same amount and currency, with payer and payee swapped, and happens once. A partial refund is a transfer without `reverses`.
+
+**How far an account may go.** `overdraft_limit_minor` is the agreed limit. `floor_minor` is the lowest balance that the database accepts right now.
+
+```sql
+-- No default for product: this fails in a cell that already has accounts.
+ALTER TABLE accounts
+  ADD COLUMN product               TEXT   NOT NULL CHECK (product <> ''),
+  ADD COLUMN overdraft_limit_minor BIGINT NOT NULL DEFAULT 0 CHECK (overdraft_limit_minor BETWEEN 0 AND 9007199254740991),
+  ADD COLUMN floor_minor           BIGINT NOT NULL DEFAULT 0,
+  DROP CONSTRAINT balance_floor,
+  DROP COLUMN overdraft_allowed,
+  ADD CONSTRAINT balance_floor CHECK (balance_minor >= floor_minor OR class = 'clearing'),
+  ADD CONSTRAINT floor_covers_limit CHECK (floor_minor <= -overdraft_limit_minor),
+  DROP CONSTRAINT accounts_status_check,
+  ADD CONSTRAINT account_status CHECK (status IN ('open', 'debits_blocked', 'frozen', 'closed'));
+GRANT UPDATE (product, overdraft_limit_minor, floor_minor) ON accounts TO ledger_writer;
+
+ALTER TABLE account_changes
+  ADD COLUMN product               TEXT   NOT NULL,
+  ADD COLUMN overdraft_limit_minor BIGINT NOT NULL,
+  DROP COLUMN overdraft_allowed,
+  DROP CONSTRAINT account_changes_status_check,
+  ADD CONSTRAINT change_status CHECK (status IN ('open', 'debits_blocked', 'frozen', 'closed'));
+
+-- A transaction is reversed once. The account tells its two entries apart.
+CREATE UNIQUE INDEX entries_reverses ON entries (reverses, account_id) WHERE reverses IS NOT NULL;
+```
+
+The writer computes the floor for each item, in order:
+
+| Item | The new floor |
+|---|---|
+| A credit, or a debit with a check of the funds | `max(floor, min(-limit, new balance))`: it rises with the balance and never falls |
+| A forced debit | `min(floor, new balance)` |
+| A new limit | `min(-new limit, balance)` |
+
+- **The funds are enough** if the new balance isn't below minus the limit. That is the writer's check, and the floor is the database's. After a forced debit took an account to −15, a credit of 10 raises the floor to −5, and a debit back to −15 is refused by both.
+- A limit can be cut while the account is below it. What is owed stays, and the customer can't owe more.
+- A loan that is paid out once: set the limit, pay out, set the limit to 0. Repayments work, and nobody can draw it again.
+- A clearing account has no floor (§7).
+- The database sees a batch only as a whole. If a debit without funds and a later credit are in one batch, only the writer's check refuses the debit.
+
+**What a status allows**
+
+| Status | Credits | Debits by the customer | Debits by the bank |
+|---|---|---|---|
+| `open` | Yes | Yes | Yes |
+| `debits_blocked` | Yes | No | Yes |
+| `frozen` | No | No | No |
+| `closed` | No | No | No |
+
+To block only a part of a balance, the ledger needs holds (§15).
+
+**When the bank's own account is short,** the customer did nothing wrong. So the answer is `503` with `payer_short`, nothing is stored, and the same key works after a top-up. It isn't a failed batch (§5.3).
+
+**`product`** says what an account is, such as `checking` or `loan`, from the bank's own list. The general ledger needs totals for each product (§15), and accounts without one would have to be sorted by hand later.
 
 ---
 
@@ -838,12 +975,13 @@ CREATE TABLE transfer_reversals (
 - **Two payers never share a transfer ID,** because it contains the bank and the payer (§5.2). So an ID that the payee's cell already knows is always a repeat.
 - **Every state change needs the old state:** `UPDATE transfers SET state = 'REVERSED' WHERE txn_id = $1 AND state = 'SENT'`. The reversal posts only if one row changed.
 - **The relay reads the `transfers` table, not the event stream,** so a broken topic can't delay money. A cell that is down delays only its own transfers.
+- **Blocked debits don't stop a transfer** (§5.8): a payee with that status is credited, and so is a payer when the transfer is reversed.
 - **Every reversal starts in the payer's cell** and claims a row in `transfer_reversals`, whoever asked for it.
 
 **Busy bank accounts**
 
 - **Many credits** (a large merchant): each cell keeps a child account (class `sub_ledger`, with the merchant as its customer) that takes credits locally and moves them to the parent every few seconds. Debits happen only at the parent.
-- **Many debits** (payroll, incoming wires): each cell gets a settlement account that is funded before the batch, so each item stays in the customer's cell. It never goes below zero. If it runs short, the rest of the batch waits for a top-up.
+- **Many debits** (payroll, incoming wires): each cell gets a settlement account that is funded before the batch, so each item stays in the customer's cell. It has no overdraft limit, so it never goes below zero. If it runs short, the rest of the batch gets `503` with `payer_short` and waits for a top-up, under the same keys. Each key comes from the file and the item, so a file that is sent twice pays once.
 
 ---
 
@@ -883,7 +1021,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 - The log is Kafka-compatible with one partition per cell. From step 3, each serving provider has its own log, and consumers read both.
 - `outbox_seq` has no gaps, so a consumer notices a missing event at the next one and asks the cell for it. It doesn't have to know which location failed.
 - `event_id` is UUIDv5 of `txn_id` with `cell + ":" + kind`. A cross-cell transfer makes an event in each cell, so `txn_id` alone would make one look like a copy of the other.
-- A posting has the kind `posting.committed`. Its payload is a JSON object with `currency`, `posted_at` and `entries`: for each entry of this cell `seq`, `account_id`, `account_seq`, `amount_minor` and `balance_after`. Fields can be added later, never renamed or removed. It has the balances of both sides, so it never goes to a customer as it is.
+- A posting has the kind `posting.committed`. Its payload is a JSON object with `currency`, `posted_at`, `business_date`, `effective_date`, `entry_kind`, `transaction_code`, `external_ref`, `reverses` and `entries`: for each entry of this cell `seq`, `account_id`, `account_seq`, `amount_minor` and `balance_after`. `reason_code` isn't in it, because a reason such as a court order isn't for every consumer. Fields can be added later, never renamed or removed. It has the balances of both sides, so it never goes to a customer as it is.
 - Delivery is at least once. A consumer makes its effect idempotent by `event_id`.
 
 `consumers.md` will hold the full contract.
@@ -955,7 +1093,7 @@ Every posting writes its event in the same transaction, and the relay publishes 
 | `candidate_waiting` (a healthy candidate exists) | < 1 for 5 min | — | 1 |
 | `directory_healthy` | — | 0 | 2 |
 | `transfer_pending_age_seconds` | p99 > 5 s | any > 5 min | 2 |
-| `clearing_imbalance_minor` | — | Not what is in flight, 15 min after the cutoff | 2 |
+| `clearing_imbalance_minor` | — | Not what is in flight, 15 min after both cells have closed the bank's day (§5.7) | 2 |
 | `control_total_breaks_total` | — | ≥ 1 unexplained | 2 |
 | `chain_mismatch_total` | — | ≥ 1 | 2 |
 | `job_checkpoint_age_seconds` (verifiers and repairs) | > 30 s | > 120 s | 2 |
@@ -987,6 +1125,9 @@ Labels are the cell, the location and a few fixed names, which is a few hundred 
 
 | Item | Needed by |
 |---|---|
+| Holds: an amount that is reserved but not posted, for card approvals, checks that aren't collected yet and court orders. They reduce `available` and the funds of every debit but a forced one | Step 0, before the batch cost is measured |
+| Whether `available` may include an overdraft limit. That is a legal question | Step 0, with the API |
+| A signal for a bank's day that wasn't closed on time. Until somebody notices, entries count for the wrong day | Step 0, with the API |
 | Where a schema upgrade (§3.4) gets its epoch, once the lease supplies it | Step 1 |
 | Moving old entries out of a cell. `transactions` stays (§5.2) | Step 2 |
 | Moving copies and etcd members from zones to providers: rehearse §4, step 3 | Step 3 |
@@ -1013,12 +1154,15 @@ An independent review found these. Don't build a later step from the text above 
 | 2 | §5.1, §7, §10 | A caller can't learn what became of a `202`, and no events say so | `GET /v1/transfers/{key}`, and an event for each final state |
 | 2 | §7 | The relay can deliver a transfer that isn't confirmed yet, against R14 | The writer hands over each transfer after its commit is confirmed |
 | 2 | §7, §8 | Transfers and clearing accounts don't carry the bank or the currency, against R15 | One clearing account for each other cell, bank and currency. Totals the same way |
+| 2 | §7 | A reversal can meet a payer's account that was frozen or closed meanwhile. The transfer then stays `SENT` | An account with a transfer in `SENT` can't be closed. For a frozen one, book it to the bank's account for unposted items |
+| 2 | §5.8, §7 | A request of the bank can debit or credit a clearing account, and then its pair doesn't net | Only the steps of §7 post there |
+| 2 | §8 | Nothing compares the ledger with the bank's general ledger | A fourth check: for each bank, business date, currency and product, the sum of balances above zero and the sum below. Which product belongs to which account of the general ledger stays outside |
 | 2 | §7 | Reversing a transfer that was already credited isn't defined | A new transfer back, debited at the payee first |
 | 2 | §10 | After an outbox row is pruned, its event can't be found again | Keep a small index row for 90 days, then in the archive |
 | 2 | §6.7, §6.8, §11 | Cells don't go home after a failover, and one spare server can't rebuild 64 cells | A handoff once the home copy is fit. Size the spares |
-| 2 | §3.3, §8, §15 | When old entries leave, daily totals and `UNIQUE (account_id, account_seq)` no longer cover them | An opening balance for each account. Partitions can be added then: attaching 1 million rows took under 0.1 s |
+| 2 | §3.3, §8, §15 | When old entries leave, daily totals, `UNIQUE (account_id, account_seq)` and the check that a transaction is reversed once no longer cover them | An opening balance for each account. Partitions can be added then: attaching 1 million rows took under 0.1 s |
 | 2 | §3.3 | `account_changes` isn't in a hash chain, and it doesn't record an account's bank and customer. No check shows a change to either | A hash chain over it that covers both. Design it with the reconciliation checks |
-| 2 | §3.1 | Moving a bucket to another cell isn't designed | It isn't needed for launch. The number format is, and it is fixed |
+| 2 | §3.1, §5.2, §7 | Moving a bucket to another cell isn't designed. A file that is sent again afterwards can pay twice: its items then come from the other cell's settlement account, and another payer gives another ID | It isn't needed for launch. The number format is, and it is fixed. Until then, a retry repeats the payer exactly |
 | 3 | §4 | The local replica has no rules, so "nothing in the takeover changes" is wrong | Say who promotes it and how it catches up. It never confirms |
 | Migration | [`migration.md`](migration.md) | See its §13 | |
 

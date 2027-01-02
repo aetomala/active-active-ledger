@@ -99,7 +99,7 @@ ALTER TABLE accounts
   DROP CONSTRAINT account_class,
   DROP CONSTRAINT balance_floor,
   ADD CONSTRAINT account_class CHECK (class IN ('customer', 'clearing', 'settlement', 'sub_ledger', 'suspense')),
-  ADD CONSTRAINT balance_floor CHECK (balance_minor >= 0 OR overdraft_allowed OR class IN ('clearing', 'suspense'));
+  ADD CONSTRAINT balance_floor CHECK (balance_minor >= floor_minor OR class IN ('clearing', 'suspense'));
 
 -- Every batch reads all of it. The database's clock judges the fence, by
 -- clock_timestamp(): now() stands still while a transaction waits for a lock.
@@ -270,6 +270,8 @@ A rollback depends on this, so its lag pages.
 | Item | How to close it |
 |---|---|
 | The job killed and frozen after every step, in both directions | A probe with two databases and a small legacy. This comes first |
+| Which dates a copied entry gets. With the day of the copy, 31 days of history look as if they happened at once | Legacy's own business date and effective date. The shadow's open day follows legacy's ([`ledger.md` §5.7](ledger.md#57-dates-and-references)) |
+| A shadow refuses a debit that legacy posted without funds, and then the gate never opens | Copy it as a forced debit ([`ledger.md` §5.8](ledger.md#58-what-the-bank-may-post)) |
 | **Known problems.** The next seven rows come from an independent review | Fix them before any migration work |
 | §5 step 2 raises the fence without the exclusive lock, so a transfer can slip past the check for transfers in flight | Raise it under the lock |
 | `inbound_transfers` doesn't move with the customer, so a transfer from a third cell can be credited on both sides | CDC and reverse sync carry it. The relay looks up the payee's cell again |
