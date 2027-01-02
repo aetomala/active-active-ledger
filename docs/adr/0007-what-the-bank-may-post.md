@@ -1,6 +1,6 @@
 # ADR-0007: What the bank may post
 
-**Status:** Accepted
+**Status:** Accepted. [ADR-0008](0008-no-debit-below-the-limit.md) makes the limit a rule
 **Date:** 2027-01-02
 
 ## Context

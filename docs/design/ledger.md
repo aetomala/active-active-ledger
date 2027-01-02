@@ -68,6 +68,7 @@ A rule holds from the step where its parts exist, and no later step may break it
 | **R15** | Every key, transaction, account and transfer belongs to one bank | 0 |
 | **R16** | A copy refuses a command whose epoch is lower than the highest it has obeyed | 1 |
 | **R17** | Every entry has a business date, and a day that a bank has closed never gets another entry | 0 |
+| **R18** | No debit leaves an account below its limit, except a forced debit by the bank, which always has a reason (§5.8). A clearing account has no limit, and neither has the suspense account of a migration | 0 |
 
 **What "done" means at step 0:** the posting is on one disk. Losing that disk loses it. R6 ends that at step 1.
 
@@ -672,7 +673,7 @@ A bank also has to record what has already happened outside. **An example:** Car
 
 **A reversal** names a transaction of the same bank in this cell. It has the same amount and currency, with payer and payee swapped, and happens once. A partial refund is a transfer without `reverses`.
 
-**How far an account may go.** `overdraft_limit_minor` is the agreed limit. `floor_minor` is the lowest balance that the database accepts right now.
+**How far an account may go** (R18). `overdraft_limit_minor` is the agreed limit, so an account may go down to minus that amount. `floor_minor` is the lowest balance that the database accepts right now.
 
 ```sql
 -- No default for product: this fails in a cell that already has accounts.
