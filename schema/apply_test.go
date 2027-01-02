@@ -52,7 +52,7 @@ func with(more ...string) fstest.MapFS {
 	return files
 }
 
-// upTo returns the first n of the real files. It is for tests of an older cell.
+// upTo returns the first n of the real files.
 func upTo(n int) fstest.MapFS {
 	GinkgoHelper()
 	entries, err := embedded.ReadDir("sql")
