@@ -18,7 +18,8 @@ import (
 
 // Writer is the one writer of a cell. It is suitable for a program that serves
 // transfers: Submit takes one request from each caller, and the writer commits them
-// in batches on a connection of its own. It ends by itself when it can't know the
+// in batches on a connection of its own. If a commit returns an error, it finds out
+// what became of the batch and goes on. It ends by itself when it can't know the
 // state of the cell anymore, or when a newer writer has started. The program then
 // ends too, or calls Start again. All methods are safe for concurrent use.
 type Writer struct {
@@ -44,6 +45,7 @@ type Writer struct {
 	// Only the writer's own goroutine uses these.
 	conn      *pgx.Conn // Nil or closed after a lost connection
 	state     raised    // As the last commit left it
+	lost      *batch    // The last batch whose commit returned an error. Nil before there was one.
 	failures  int       // Batches with requests that failed since the last one that committed
 	nextPrune time.Time // When old keys should be deleted next
 }
@@ -202,7 +204,8 @@ func (w *Writer) submit(ctx context.Context, r Request) (Answer, error) {
 }
 
 // Stop ends the writer: it takes no new request, finishes the batch that is
-// running, and answers everything that still waits with ErrUnavailable. It returns
+// running, and answers everything that still waits with ErrUnavailable. If the writer
+// is finding out what became of a commit, that ends too, without an answer. It returns
 // once the writer has ended, or the context error if ctx ends first — the writer
 // goes on stopping then. It is idempotent, also for a writer that has ended by
 // itself.
@@ -224,9 +227,9 @@ func (w *Writer) Stop(ctx context.Context) error {
 func (w *Writer) Done() <-chan struct{} { return w.done }
 
 // Err returns why the writer ended by itself: an error that wraps ErrFenced,
-// ErrRefused, ErrFailing, ErrCommit or ErrReplication. It is nil while the writer
-// runs, and after Stop, unless the writer had ended before or its last batch ended
-// it.
+// ErrRefused, ErrFailing, ErrCommit, ErrHistory or ErrReplication. It is nil while
+// the writer runs, and after Stop, unless the writer had ended before or its last
+// batch ended it.
 func (w *Writer) Err() error {
 	select {
 	case <-w.done:
@@ -350,7 +353,7 @@ func (w *Writer) failed(ctx context.Context, err error) error {
 	switch {
 	case errors.Is(err, ErrCommit):
 		w.metrics.IncrementCounter(metricUnknown, w.labels)
-		return err
+		return w.resolve(ctx, w.lost, err)
 	case errors.Is(err, ErrFenced), errors.Is(err, ErrReplication):
 		return err
 	}
@@ -358,12 +361,7 @@ func (w *Writer) failed(ctx context.Context, err error) error {
 	// ===== STEP 2: Errors That Can Go Away =====
 	// A wrong row never goes away, whatever became of the connection after it.
 	if !errors.Is(err, ErrRefused) && passes(err, w.conn == nil || w.conn.IsClosed()) {
-		w.failures++
-		w.logger.Warn(ctx, "a batch failed", "error", err, "in_a_row", w.failures)
-		if w.failures < w.limits.failures {
-			return nil
-		}
-		return fmt.Errorf("%w: %w", ErrFailing, err)
+		return w.countFailure(ctx, err)
 	}
 
 	// ===== STEP 3: Every Other Error =====
@@ -372,6 +370,17 @@ func (w *Writer) failed(ctx context.Context, err error) error {
 		return err
 	}
 	return fmt.Errorf("%w: %w", ErrRefused, err)
+}
+
+// countFailure counts a batch that failed with err and stored nothing. Returns nil if
+// the writer goes on, and ErrFailing if it was the last one that may fail in a row.
+func (w *Writer) countFailure(ctx context.Context, err error) error {
+	w.failures++
+	w.logger.Warn(ctx, "a batch failed", "error", err, "in_a_row", w.failures)
+	if w.failures < w.limits.failures {
+		return nil
+	}
+	return fmt.Errorf("%w: %w", ErrFailing, err)
 }
 
 // try commits items in one transaction and gives each one its answer. If it returns
@@ -401,10 +410,7 @@ func (w *Writer) try(ctx context.Context, items []*item, floor bool) error {
 
 	// ===== STEP 3: Remember =====
 	w.failures = 0
-	w.state.head = b.head
-	for name, last := range b.after {
-		w.state.counters[name] = last
-	}
+	w.remember(b)
 
 	// ===== STEP 4: Answer =====
 	// Only now, because nothing may leave before the commit.
@@ -418,6 +424,14 @@ func (w *Writer) try(ctx context.Context, items []*item, floor bool) error {
 		it.done <- outcome{answer: b.answers[i]}
 	}
 	return nil
+}
+
+// remember takes over the counters and the chain head of b, which has committed.
+func (w *Writer) remember(b *batch) {
+	w.state.head = b.head
+	for name, last := range b.after {
+		w.state.counters[name] = last
+	}
 }
 
 // open begins a transaction and reads the fence. It connects again if the
@@ -447,11 +461,12 @@ func (w *Writer) open(ctx context.Context) (pgx.Tx, *batch, error) {
 
 // commit commits tx within a limit of its own, whatever became of the limit of its
 // statements. Returns ErrCommit after any error, because the server may have
-// committed all the same.
+// committed all the same, and keeps b for finding that out.
 func (w *Writer) commit(tx pgx.Tx, b *batch) error {
 	ctx, cancel := context.WithTimeout(context.Background(), w.limits.commit)
 	defer cancel()
 	if err := tx.Commit(ctx); err != nil {
+		w.lost = b
 		w.logger.Error(ctx, "a commit returned an error", "error", err, "xid", b.xid, "pid", b.pid)
 		return fmt.Errorf("%w: %w", ErrCommit, err)
 	}

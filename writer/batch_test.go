@@ -379,12 +379,7 @@ var _ = Describe("Batches", func() {
 
 		DescribeTable("connects again after it lost the connection before the commit", func(at string) {
 			c := configOf(name)
-			var dials atomic.Int64
-			dial := c.Connection.DialFunc
-			c.Connection.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				dials.Add(1)
-				return dial(ctx, network, addr)
-			}
+			dials := dialed(c)
 			watch(c, onFirst(at, func() error { return errNetwork }))
 			w := started(ctx, c, designLimits())
 			r := transfer(alice, bob, 1)
@@ -452,17 +447,6 @@ var _ = Describe("Batches", func() {
 
 	// ===== PHASE 4: The Commit =====
 	Describe("Phase 4: The Commit", func() {
-		// dialed counts the connections of c.
-		dialed := func(c Config) *atomic.Int64 {
-			var dials atomic.Int64
-			dial := c.Connection.DialFunc
-			c.Connection.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				dials.Add(1)
-				return dial(ctx, network, addr)
-			}
-			return &dials
-		}
-
 		It("waits for a late commit, whatever became of the time of its statements", func() {
 			c := configOf(name)
 			dials := dialed(c)
@@ -474,34 +458,6 @@ var _ = Describe("Batches", func() {
 			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
 			Expect(dials.Load()).To(Equal(int64(1)))
 		})
-
-		DescribeTable("ends when it doesn't know what became of a commit", func(lose func(Config), again string) {
-			// ===== STEP 1: Lose the Commit =====
-			c := configOf(name)
-			dials := dialed(c)
-			lose(c)
-			record := newRecorder(&c)
-			w := started(ctx, c, designLimits())
-			r := transfer(alice, bob, 1)
-			begun := time.Now()
-			Expect(one(ctx, w, r)).To(Equal(unavailable))
-			Expect(time.Since(begun)).To(BeNumerically("<", 1300*time.Millisecond))
-			Eventually(ctx, w.Done()).Should(BeClosed())
-			Expect(w.Err()).To(MatchError(ErrCommit))
-			Consistently(dials.Load, 200*time.Millisecond).Should(Equal(int64(1)))
-			Expect(record.count("commit_unknown_total")).To(Equal(1))
-			lines, _, _ := record.all()
-			Expect(lines).To(ContainElement(MatchRegexp(`^ERROR a commit returned an error \[cell 17 error .* xid [1-9][0-9]* pid [1-9][0-9]*\]$`)))
-
-			// ===== STEP 2: Start Again, and Send It Again =====
-			next := started(ctx, configOf(name), designLimits())
-			Expect(one(ctx, next, r)).To(Equal(again))
-			Expect(testutil.Read[int](ctx, db, posted)).To(Equal(1))
-			Expect(problems(ctx, db)).To(BeEmpty())
-		},
-			Entry("that was never sent", func(c Config) { watch(c, atCommit(func() error { return errNetwork })) }, "201"),
-			Entry("whose answer is lost", func(c Config) { c.Connection.AfterNetConnect = afterConnect(deaf()) }, "201 again"),
-		)
 
 		It("logs the numbers of the transaction and the session", func() {
 			c := configOf(name)

@@ -197,23 +197,6 @@ CREATE TRIGGER t BEFORE INSERT ON entries EXECUTE FUNCTION f()`)
 			Eventually(ctx, w.Done()).Should(BeClosed())
 			Expect(w.Err()).To(MatchError(ErrFenced))
 		})
-
-		It("ends when it doesn't know what became of the commit", func() {
-			keys(1, "721 hours")
-			c := configOf(name)
-			deleted := false
-			watch(c, func(sent string) error {
-				deleted = deleted || strings.Contains(sent, "DELETE FROM idempotency")
-				if deleted && isCommit(sent) {
-					return errNetwork
-				}
-				return nil
-			})
-			w := started(ctx, c, designLimits())
-			Eventually(ctx, w.Done()).Should(BeClosed())
-			Expect(w.Err()).To(MatchError(ErrCommit))
-			Expect(left()).To(Equal([]string{"721 hours: 1"}))
-		})
 	})
 
 	// ===== PHASE 3: Signals =====

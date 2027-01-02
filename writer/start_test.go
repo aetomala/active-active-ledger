@@ -431,12 +431,7 @@ var _ = Describe("Start and Stop", func() {
 
 		It("dials once for a connection, also when it is closed", func() {
 			c := configOf(name)
-			var dials atomic.Int64
-			dial := c.Connection.DialFunc
-			c.Connection.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
-				dials.Add(1)
-				return dial(ctx, network, addr)
-			}
+			dials := dialed(c)
 			w := started(ctx, c, designLimits())
 			Expect(one(ctx, w, transfer(alice, bob, 1))).To(Equal("201"))
 			Expect(w.Stop(ctx)).To(Succeed())

@@ -97,6 +97,21 @@ func rested(ctx context.Context, c Config, l limits) *Writer {
 	return w
 }
 
+// dialed counts the connections that c makes from now on. A dial that fails doesn't
+// count, because a name can have an address where nobody answers.
+func dialed(c Config) *atomic.Int64 {
+	dials := new(atomic.Int64)
+	dial := c.Connection.DialFunc
+	c.Connection.DialFunc = func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dial(ctx, network, addr)
+		if err == nil {
+			dials.Add(1)
+		}
+		return conn, err
+	}
+	return dials
+}
+
 // transfer returns a request with a new key, from the owner of the account from.
 func transfer(from, to, minor int64) Request {
 	r := Request{Tenant: "bank-a", Key: uuid.New(), Actor: "actor-1", Channel: "app", RequestID: "request-1",

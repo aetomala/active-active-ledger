@@ -25,6 +25,8 @@ type limits struct {
 	start      time.Duration // The first connection, and then the same again for the transaction that raises the epoch
 	statements time.Duration // All statements of a batch together, a new connection included
 	commit     time.Duration // The commit of a batch
+	resolve    time.Duration // The search for what became of a commit, with every try
+	again      time.Duration // From one try of that search to the next
 	failures   int           // Batches that fail in a row before the writer stops
 
 	// ===== Pruning =====
@@ -36,7 +38,8 @@ type limits struct {
 func designLimits() limits {
 	return limits{
 		batch: 50, gather: 5 * time.Millisecond, wait: time.Second, queue: 2000,
-		start: 10 * time.Second, statements: 2 * time.Second, commit: time.Second, failures: 3,
+		start: 10 * time.Second, statements: 2 * time.Second, commit: time.Second,
+		resolve: 10 * time.Second, again: 50 * time.Millisecond, failures: 3,
 		pruneRows: 1000, pruneEvery: time.Minute,
 	}
 }
