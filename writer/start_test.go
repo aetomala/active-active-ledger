@@ -226,9 +226,9 @@ var _ = Describe("Start and Stop", func() {
 			Entry("for another cell", func(c *Config) { c.Cell = 1 }, "SELECT 1", ErrNoCell),
 			Entry("when foreign keys can be off", func(*Config) { alter("session_replication_role = replica") }, "SELECT 1", ErrReplication),
 			Entry("when session_replication_role is local", func(*Config) { alter("session_replication_role = local") }, "SELECT 1", ErrReplication),
-			Entry("with an older schema", func(*Config) { testutil.Run(ctx, db, "DELETE FROM schema_migrations WHERE version = 2") }, "SELECT 1", schema.ErrOutdated),
+			Entry("with an older schema", func(*Config) { testutil.Run(ctx, db, "DELETE FROM schema_migrations WHERE version = 3") }, "SELECT 1", schema.ErrOutdated),
 			Entry("with a newer schema", func(*Config) {
-				testutil.Run(ctx, db, "INSERT INTO schema_migrations SELECT 3, 'x', sha256, applied_at FROM schema_migrations WHERE version = 2")
+				testutil.Run(ctx, db, "INSERT INTO schema_migrations SELECT 4, 'x', sha256, applied_at FROM schema_migrations WHERE version = 3")
 			}, "SELECT 1", schema.ErrUnknownVersion),
 			Entry("when the counter is behind the last entry", func(*Config) { testutil.Run(ctx, db, "UPDATE cell_counters SET last = 1 WHERE name = 'seq'") },
 				"UPDATE cell_counters SET last = 2 WHERE name = 'seq'", ErrHistory),

@@ -37,7 +37,9 @@ const (
 	carol = 17000000000001  // bank-b, 100.00
 	dave  = 17000000000002  // bank-b, nothing
 
-	accounts = `INSERT INTO accounts (id, tenant, customer, class, currency, balance_minor, overdraft_allowed) VALUES
+	// The open days of the two banks. They are different, and both are in the past.
+	accounts = `INSERT INTO banks (tenant, open_date) VALUES ('bank-a', '2026-11-27'), ('bank-b', '2026-12-31');
+INSERT INTO accounts (id, tenant, customer, class, currency, balance_minor, overdraft_allowed) VALUES
 (217000000000001, 'bank-a', 'alice', 'customer', 'USD', 10000, false),
 (217000000000002, 'bank-a', 'bob', 'customer', 'USD', 0, false),
 (217000000000003, 'bank-a', NULL, 'settlement', 'USD', 0, true),
@@ -207,8 +209,8 @@ func items(requests ...Request) []*item {
 // problems lists what breaks one of these rules in the tables: no number is
 // missing, each balance follows from the one before it and the amount, balances and
 // counters match the entries, a transaction is balanced and has a key and an event,
-// the epoch never goes back, the times are the same, and each hash is the one of its
-// row. It computes the hashes in SQL, by the table of docs/design/ledger.md §5.6.
+// the epoch never goes back, the times and the days are the same, and each hash is
+// the one of its row. It computes the hashes in SQL, by the table of docs/design/ledger.md §5.6.
 func problems(ctx context.Context, c *pgx.Conn) []string {
 	GinkgoHelper()
 	return testutil.List(ctx, c, `
@@ -218,7 +220,8 @@ WITH e AS (
     WINDOW w AS (ORDER BY seq), a AS (PARTITION BY account_id ORDER BY seq)
 ), t AS (
   SELECT txn_id, count(*) AS n, sum(amount_minor) AS total, min(seq) AS first, max(seq) AS last, max(amount_minor) AS most,
-    min(posted_at) AS at, count(DISTINCT posted_at) AS times, count(DISTINCT currency) AS currencies FROM entries GROUP BY txn_id
+    min(posted_at) AS at, count(DISTINCT posted_at) AS times, count(DISTINCT currency) AS currencies,
+    min(business_date) AS business, min(effective_date) AS effective, count(DISTINCT (business_date, effective_date)) AS days FROM entries GROUP BY txn_id
 ), o AS (
   SELECT *, row_number() OVER (ORDER BY outbox_seq) AS place, row_number() OVER (PARTITION BY tenant ORDER BY outbox_seq) AS tenant_place FROM outbox
 )
@@ -231,14 +234,18 @@ UNION ALL SELECT 'entry ' || seq || ' has a wrong hash' FROM entries e, cell_fen
   || int8send(36) || convert_to(txn_id::text, 'UTF8') || int8send(length(account_id::text)) || convert_to(account_id::text, 'UTF8')
   || int8send(amount_minor) || int8send(3) || convert_to(currency::text, 'UTF8') || int8send(balance_after)
   || int8send(octet_length(kind)) || convert_to(kind, 'UTF8') || int8send(0)
-  || int8send((extract(epoch FROM posted_at) * 1000000)::bigint) || int8send(e.epoch)
+  || int8send((extract(epoch FROM posted_at) * 1000000)::bigint)
+  || int8send(10) || convert_to(to_char(business_date, 'YYYY-MM-DD'), 'UTF8') || int8send(10) || convert_to(to_char(effective_date, 'YYYY-MM-DD'), 'UTF8')
+  || int8send(e.epoch)
   || int8send(octet_length(actor)) || convert_to(actor, 'UTF8') || int8send(octet_length(channel)) || convert_to(channel, 'UTF8')
-  || int8send(octet_length(request_id)) || convert_to(request_id, 'UTF8') || int8send(0) || int8send(0))
+  || int8send(octet_length(request_id)) || convert_to(request_id, 'UTF8') || int8send(0) || int8send(0)
+  || int8send(octet_length(transaction_code)) || convert_to(transaction_code, 'UTF8') || int8send(octet_length(external_ref)) || convert_to(external_ref, 'UTF8'))
 UNION ALL SELECT 'account ' || a.id || ' has a wrong balance or number' FROM accounts a
   JOIN LATERAL (SELECT balance_after, account_seq FROM entries WHERE account_id = a.id ORDER BY seq DESC LIMIT 1) l ON true
   WHERE (a.balance_minor, a.account_seq) <> (l.balance_after, l.account_seq)
 UNION ALL SELECT 'transaction ' || x.txn_id || ' is wrong' FROM transactions x LEFT JOIN t USING (txn_id)
-  WHERE (t.n, t.total, t.first, t.last, t.most, t.at, t.times, t.currencies) IS DISTINCT FROM (2, 0, x.first_seq, x.first_seq + 1, x.amount_minor, x.created_at, 1, 1)
+  WHERE (t.n, t.total, t.first, t.last, t.most, t.at, t.times, t.currencies, t.business, t.effective, t.days)
+    IS DISTINCT FROM (2, 0, x.first_seq, x.first_seq + 1, x.amount_minor, x.created_at, 1, 1, x.business_date, x.effective_date, 1)
 UNION ALL SELECT 'transaction ' || x.txn_id || ' has no event or no key' FROM transactions x
   LEFT JOIN outbox o USING (txn_id, tenant) LEFT JOIN idempotency i USING (txn_id, tenant) WHERE o.txn_id IS NULL OR i.txn_id IS NULL OR i.request_hash <> x.request_hash
 UNION ALL SELECT 'event ' || outbox_seq || ' has a wrong number' FROM o WHERE outbox_seq <> place OR tenant_seq <> tenant_place

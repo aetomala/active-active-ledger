@@ -40,12 +40,22 @@ type Entry struct {
 	PostedAt time.Time // When the writer posted it. Hash cuts it to microseconds.
 	Epoch    int64     // The epoch of the writer that posted it
 
+	// ===== Days =====
+	// Hash takes the day that each value shows, in the value's own time zone. A
+	// time of day doesn't matter.
+	BusinessDate  time.Time // The day in the bank's books
+	EffectiveDate time.Time // The day from which it counts for the customer
+
 	// ===== Audit =====
 	Actor         string // Who asked for it
 	Channel       string // Where the request came in
 	RequestID     string // The request, for finding it in logs
 	ReasonCode    string // Why. Empty if nobody gave a reason.
 	PolicyVersion string // The rules that allowed it. Empty if none applied.
+
+	// ===== References =====
+	TransactionCode string // What it was, from the bank's own list. Empty if nobody gave one.
+	ExternalRef     string // Finds the item outside the bank. Empty if nobody gave one.
 }
 
 // Hash returns the SHA-256 of all fields of e, PrevHash included, in the order
@@ -74,12 +84,16 @@ func (e Entry) Hash() [sha256.Size]byte {
 	b.text(e.Kind)
 	b.text(reverses)
 	b.integer(e.PostedAt.UnixMicro())
+	b.text(e.BusinessDate.Format(time.DateOnly))
+	b.text(e.EffectiveDate.Format(time.DateOnly))
 	b.integer(e.Epoch)
 	b.text(e.Actor)
 	b.text(e.Channel)
 	b.text(e.RequestID)
 	b.text(e.ReasonCode)
 	b.text(e.PolicyVersion)
+	b.text(e.TransactionCode)
+	b.text(e.ExternalRef)
 
 	// ===== STEP 3: Hash =====
 	return sha256.Sum256(b)

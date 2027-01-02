@@ -65,28 +65,46 @@ var _ = Describe("Submit", func() {
 			// ===== STEP 2: Compare With Literals =====
 			const txn = "014b62e0-ea89-5bd8-826c-5065922d4305"
 			const hash = "20f5a5d6ef2d8958924bc6acae96ec5062682b16271736380d85e042470e9381"
-			body := `{"transaction_id":"` + txn + `","from_account":217000000000001,"to_account":217000000000002,"amount_minor":5000,"currency":"USD","posted_at":"` + at + `"}`
+			body := `{"transaction_id":"` + txn + `","from_account":217000000000001,"to_account":217000000000002,"amount_minor":5000,"currency":"USD","posted_at":"` + at + `","business_date":"2026-11-27","effective_date":"2026-11-27"}`
 			Expect(got[0].answer.Body).To(Equal(body))
 			Expect(got[1].answer.Body).To(Equal(`{"error": "insufficient_funds"}`))
 			Expect(testutil.List(ctx, db, `SELECT concat_ws('|', tenant, key, encode(request_hash, 'hex'), coalesce(txn_id::text, 'NULL'), status_code,
 				response = '`+body+`', response::text = '{"error": "insufficient_funds"}', created_at = (SELECT posted_at FROM entries WHERE seq = 1)) FROM idempotency ORDER BY key`)).To(HaveExactElements(
 				"bank-a|00000000-0000-4000-8000-000000000001|"+hash+"|"+txn+"|201|t|f|t",
 				MatchRegexp(`^bank-a\|00000000-0000-4000-8000-000000000002\|[0-9a-f]{64}\|NULL\|422\|f\|t\|t$`)))
-			Expect(testutil.List(ctx, db, "SELECT concat_ws('|', txn_id, tenant, kind, amount_minor, currency, encode(request_hash, 'hex'), first_seq) FROM transactions")).To(
-				Equal([]string{txn + "|bank-a|posting|5000|USD|" + hash + "|1"}))
+			Expect(testutil.List(ctx, db, "SELECT concat_ws('|', txn_id, tenant, kind, amount_minor, currency, encode(request_hash, 'hex'), first_seq, business_date, effective_date) FROM transactions")).To(
+				Equal([]string{txn + "|bank-a|posting|5000|USD|" + hash + "|1|2026-11-27|2026-11-27"}))
 			Expect(testutil.List(ctx, db, `SELECT concat_ws('|', seq, txn_id, account_id, account_seq, amount_minor, currency, balance_after, kind, coalesce(reverses::text, 'NULL'),
-				epoch, actor, channel, request_id, reason_code, policy_version) FROM entries ORDER BY seq`)).To(Equal([]string{
-				"1|" + txn + "|217000000000001|1|-5000|USD|5000|posting|NULL|1|actor-1|app|request-1||",
-				"2|" + txn + "|217000000000002|1|5000|USD|5000|posting|NULL|1|actor-1|app|request-1||",
+				epoch, actor, channel, request_id, reason_code, policy_version, business_date, effective_date, transaction_code, external_ref) FROM entries ORDER BY seq`)).To(Equal([]string{
+				"1|" + txn + "|217000000000001|1|-5000|USD|5000|posting|NULL|1|actor-1|app|request-1|||2026-11-27|2026-11-27||",
+				"2|" + txn + "|217000000000002|1|5000|USD|5000|posting|NULL|1|actor-1|app|request-1|||2026-11-27|2026-11-27||",
 			}))
 			Expect(testutil.List(ctx, db, `SELECT concat_ws('|', outbox_seq, event_id, tenant, tenant_seq, kind, txn_id, epoch, coalesce(published_at::text, 'NULL')) FROM outbox`)).To(
 				Equal([]string{"1|f1b19e1a-6faa-5e1d-931c-0b30d1f5aace|bank-a|1|posting.committed|" + txn + "|1|NULL"}))
-			Expect(testutil.Read[string](ctx, db, "SELECT payload::text FROM outbox")).To(MatchJSON(`{"currency": "USD", "posted_at": "` + at + `", "entries": [
+			Expect(testutil.Read[string](ctx, db, "SELECT payload::text FROM outbox")).To(MatchJSON(`{"currency": "USD", "posted_at": "` + at + `", "business_date": "2026-11-27", "effective_date": "2026-11-27",
+				"entry_kind": "posting", "transaction_code": "", "external_ref": "", "reverses": "", "entries": [
 				{"seq": 1, "account_id": 217000000000001, "account_seq": 1, "amount_minor": -5000, "balance_after": 5000},
 				{"seq": 2, "account_id": 217000000000002, "account_seq": 1, "amount_minor": 5000, "balance_after": 5000}]}`))
 			Expect(testutil.List(ctx, db, "SELECT name || ' ' || last FROM cell_counters ORDER BY name")).To(Equal([]string{"outbox_seq 1", "seq 2", "tenant_seq/bank-a 1"}))
 			Expect(testutil.List(ctx, db, balances)).To(Equal([]string{"17000000000001 10000 0", "17000000000002 0 0",
 				"217000000000001 5000 1", "217000000000002 5000 1", "217000000000003 0 0"}))
+			Expect(problems(ctx, db)).To(BeEmpty())
+		})
+
+		It("counts a transfer for the day that is open in its bank", func() {
+			const days = `SELECT concat_ws(' ', e.seq, t.tenant, e.business_date, e.effective_date, t.business_date, t.effective_date,
+				o.payload->>'business_date', o.payload->>'effective_date', i.response->>'business_date', i.response->>'effective_date')
+				FROM entries e JOIN transactions t USING (txn_id) JOIN outbox o USING (txn_id) JOIN idempotency i USING (txn_id) ORDER BY e.seq`
+			in := func(seq int, tenant, day string) string {
+				return fmt.Sprint(seq, " ", tenant, strings.Repeat(" "+day, 8))
+			}
+			w := started(ctx, configOf(name), gathering())
+			Expect(said(together(ctx, w, transfer(alice, bob, 5), transfer(carol, dave, 7), transfer(bob, alice, 1))...)).To(Equal([]string{"201", "201", "201"}))
+			testutil.Run(ctx, db, "UPDATE banks SET open_date = '2026-11-30' WHERE tenant = 'bank-a'")
+			Expect(said(together(ctx, w, transfer(carol, dave, 7), transfer(alice, bob, 5))...)).To(Equal([]string{"201", "201"}))
+			Expect(testutil.List(ctx, db, days)).To(Equal([]string{in(1, "bank-a", "2026-11-27"), in(2, "bank-a", "2026-11-27"), in(3, "bank-b", "2026-12-31"),
+				in(4, "bank-b", "2026-12-31"), in(5, "bank-a", "2026-11-27"), in(6, "bank-a", "2026-11-27"), in(7, "bank-b", "2026-12-31"),
+				in(8, "bank-b", "2026-12-31"), in(9, "bank-a", "2026-11-30"), in(10, "bank-a", "2026-11-30")}))
 			Expect(problems(ctx, db)).To(BeEmpty())
 		})
 
@@ -124,6 +142,7 @@ var _ = Describe("Submit", func() {
 		})
 
 		It("keeps two banks apart whose names differ only in capitals", func() {
+			testutil.Run(ctx, db, "INSERT INTO banks VALUES ('Bank-A', '2026-11-26')")
 			testutil.Run(ctx, db, `INSERT INTO accounts (id, tenant, customer, currency, balance_minor) VALUES
 				(217000000000031, 'Bank-A', 'alice', 'USD', 100), (217000000000032, 'Bank-A', 'bob', 'USD', 0)`)
 			w := started(ctx, configOf(name), gathering())
@@ -170,9 +189,12 @@ var _ = Describe("Submit", func() {
 			// ===== STEP 1: Make the Cell Old =====
 			testutil.Run(ctx, db, `UPDATE cell_fence SET epoch = 1::bigint << 40`)
 			testutil.Run(ctx, db, `UPDATE accounts SET account_seq = 1::bigint << 41 WHERE id IN (217000000000001, 217000000000002)`)
-			testutil.Run(ctx, db, `INSERT INTO transactions (txn_id, tenant, kind, amount_minor, currency, request_hash, first_seq) VALUES (gen_random_uuid(), 'bank-a', 'posting', 1, 'USD', sha256(''), 1)`)
-			testutil.Run(ctx, db, `INSERT INTO entries (seq, txn_id, account_id, account_seq, amount_minor, currency, balance_after, kind, epoch, posted_at, actor, channel, request_id, prev_hash, hash)
-				SELECT 1::bigint << 42, txn_id, 217000000000001, 1::bigint << 41, 1, 'USD', 1, 'posting', 1, now(), 'a', 'b', 'c', sha256(''), sha256('x') FROM transactions`)
+			testutil.Run(ctx, db, `INSERT INTO transactions (txn_id, tenant, kind, amount_minor, currency, request_hash, first_seq, business_date, effective_date)
+				VALUES (gen_random_uuid(), 'bank-a', 'posting', 1, 'USD', sha256(''), 1, '2026-11-26', '2026-11-26')`)
+			testutil.Run(ctx, db, `INSERT INTO entries (seq, txn_id, account_id, account_seq, amount_minor, currency, balance_after, kind, epoch, posted_at, actor, channel, request_id, prev_hash, hash,
+				business_date, effective_date, transaction_code, external_ref)
+				SELECT 1::bigint << 42, txn_id, 217000000000001, 1::bigint << 41, 1, 'USD', 1, 'posting', 1, now(), 'a', 'b', 'c', sha256(''), sha256('x'),
+				'2026-11-26', '2026-11-26', '', '' FROM transactions`)
 			testutil.Run(ctx, db, `INSERT INTO cell_counters VALUES ('seq', 1::bigint << 42), ('outbox_seq', 1::bigint << 43), ('tenant_seq/bank-a', 1::bigint << 44)`)
 
 			// ===== STEP 2: Post =====
@@ -309,6 +331,10 @@ var _ = Describe("Submit", func() {
 			first := together(ctx, w, r)
 			Expect(said(first...)).To(Equal([]string{"201"}))
 			testutil.Run(ctx, db, "DELETE FROM idempotency")
+			// Its own two days count, which are different here, and not the day that is open now.
+			testutil.Run(ctx, db, "UPDATE transactions SET business_date = '2026-11-26', effective_date = '2026-10-31'")
+			testutil.Run(ctx, db, "UPDATE banks SET open_date = '2026-11-30'")
+			days := strings.NewReplacer(`"business_date":"2026-11-27"`, `"business_date":"2026-11-26"`, `"effective_date":"2026-11-27"`, `"effective_date":"2026-10-31"`)
 			before := everything(ctx, db)
 
 			// ===== STEP 2: Try Again =====
@@ -316,12 +342,26 @@ var _ = Describe("Submit", func() {
 			other.Transfer.Amount.Minor++
 			again := together(ctx, w, r, other, r)
 			Expect(said(again...)).To(Equal([]string{"201 again", "422 key_reused", "201 again"}))
-			Expect(again[0].answer.Body).To(MatchJSON(first[0].answer.Body))
+			Expect(again[0].answer.Body).To(MatchJSON(days.Replace(first[0].answer.Body)))
 			Expect(everything(ctx, db)).To(Equal(before))
 
 			// ===== STEP 3: Try Again Behind a New Request =====
 			Expect(said(together(ctx, w, transfer(alice, bob, 1), r)...)).To(Equal([]string{"201", "201 again"}))
 		})
+
+		DescribeTable("writes a day with ten characters", func(day string) {
+			testutil.Run(ctx, db, "UPDATE banks SET open_date = '"+day+"'")
+			w := started(ctx, configOf(name), gathering())
+			got := together(ctx, w, transfer(alice, bob, 5))
+			Expect(got[0].answer.Body).To(HaveSuffix(`,"business_date":"` + day + `","effective_date":"` + day + `"}`))
+			Expect(testutil.List(ctx, db, "SELECT payload->>'business_date' || ' ' || (payload->>'effective_date') FROM outbox")).To(Equal([]string{day + " " + day}))
+			Expect(testutil.List(ctx, db, "SELECT DISTINCT to_char(business_date, 'YYYY-MM-DD') || to_char(effective_date, ' YYYY-MM-DD') FROM entries")).To(Equal([]string{day + " " + day}))
+			Expect(problems(ctx, db)).To(BeEmpty())
+		},
+			Entry("for the first day that a bank can have", "0001-01-01"),
+			Entry("for the last one", "9999-12-31"),
+			Entry("for a leap day", "2028-02-29"),
+		)
 
 		It("decides a declined transfer again when its key is gone", func() {
 			w := started(ctx, configOf(name), gathering())

@@ -24,6 +24,9 @@ type account struct {
 	overdraft bool    // It may go below zero
 	status    string  // Only open can pay or be paid
 
+	// ===== Bank =====
+	openDay time.Time // The day that is open in the books of its bank
+
 	// ===== Changing =====
 	balance    int64 // In minor units
 	seq        int64 // The number of its last entry
@@ -89,10 +92,19 @@ const timeForm = "2006-01-02T15:04:05.000000Z"
 // of the event's ID, so it never changes.
 const kindCommitted = "posting.committed"
 
-// postedBody returns the body of the answer to a transfer that posted at the time
+// times says when a transaction posted, and for which days it counts. It is suitable
+// for its answer and its event. It is a plain value, so copies are safe for
+// concurrent use.
+type times struct {
+	posted    time.Time // By the database's clock
+	business  time.Time // The day in the bank's books
+	effective time.Time // The day from which it counts for the customer
+}
+
+// postedBody returns the body of the answer to a transfer that posted at the times
 // at. It only has what the table transactions and a repeated request hold, so it
 // can be built again when the stored answer is gone.
-func postedBody(txnID uuid.UUID, t ledger.Transfer, at time.Time) string {
+func postedBody(txnID uuid.UUID, t ledger.Transfer, at times) string {
 	return text(struct {
 		TransactionID uuid.UUID `json:"transaction_id"`
 		From          int64     `json:"from_account"`
@@ -100,7 +112,10 @@ func postedBody(txnID uuid.UUID, t ledger.Transfer, at time.Time) string {
 		Amount        int64     `json:"amount_minor"`
 		Currency      string    `json:"currency"`
 		PostedAt      string    `json:"posted_at"`
-	}{txnID, t.From, t.To, t.Amount.Minor, t.Amount.Currency, at.UTC().Format(timeForm)})
+		BusinessDate  string    `json:"business_date"`
+		EffectiveDate string    `json:"effective_date"`
+	}{txnID, t.From, t.To, t.Amount.Minor, t.Amount.Currency, at.posted.UTC().Format(timeForm),
+		at.business.Format(time.DateOnly), at.effective.Format(time.DateOnly)})
 }
 
 // declinedBody returns the body of the answer to a declined request.
@@ -116,13 +131,21 @@ type eventEntry struct {
 	BalanceAfter int64 `json:"balance_after"` // The account's balance with this entry
 }
 
-// eventPayload returns the payload of the event of a posting.
-func eventPayload(currency string, at time.Time, entries []eventEntry) string {
+// eventPayload returns the payload of the event of a transfer. A transfer has no
+// code, no reference and nothing that it reverses, so those three are empty texts.
+func eventPayload(currency string, at times, entries []eventEntry) string {
 	return text(struct {
-		Currency string       `json:"currency"`
-		PostedAt string       `json:"posted_at"`
-		Entries  []eventEntry `json:"entries"`
-	}{currency, at.UTC().Format(timeForm), entries})
+		Currency        string       `json:"currency"`
+		PostedAt        string       `json:"posted_at"`
+		BusinessDate    string       `json:"business_date"`
+		EffectiveDate   string       `json:"effective_date"`
+		EntryKind       string       `json:"entry_kind"`
+		TransactionCode string       `json:"transaction_code"`
+		ExternalRef     string       `json:"external_ref"`
+		Reverses        string       `json:"reverses"`
+		Entries         []eventEntry `json:"entries"`
+	}{Currency: currency, PostedAt: at.posted.UTC().Format(timeForm), BusinessDate: at.business.Format(time.DateOnly),
+		EffectiveDate: at.effective.Format(time.DateOnly), EntryKind: ledger.KindPosting, Entries: entries})
 }
 
 // eventID returns the ID of the event of a posting in cell. The other cell of a

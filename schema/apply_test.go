@@ -2,6 +2,7 @@ package schema
 
 import (
 	"context"
+	"errors"
 	"net"
 	"os"
 	"strings"
@@ -47,6 +48,20 @@ func with(more ...string) fstest.MapFS {
 	files := fstest.MapFS{"0001_initial.sql": {Data: first}}
 	for i, sql := range more {
 		files["000"+string(rune('2'+i))+"_more.sql"] = &fstest.MapFile{Data: []byte(sql)}
+	}
+	return files
+}
+
+// upTo returns the first n of the real files. It is for tests of an older cell.
+func upTo(n int) fstest.MapFS {
+	GinkgoHelper()
+	entries, err := embedded.ReadDir("sql")
+	Expect(err).NotTo(HaveOccurred())
+	files := fstest.MapFS{}
+	for _, e := range entries[:n] {
+		data, err := embedded.ReadFile("sql/" + e.Name())
+		Expect(err).NotTo(HaveOccurred())
+		files[e.Name()] = &fstest.MapFile{Data: data}
 	}
 	return files
 }
@@ -241,6 +256,20 @@ var _ = Describe("Apply", func() {
 				Expect(string(second)).To(Equal(block))
 			})
 
+			It("has the first block about dates in the design as its third file", func() {
+				design, err := os.ReadFile("../docs/design/ledger.md")
+				Expect(err).NotTo(HaveOccurred())
+				_, rest, ok := strings.Cut(string(design), "\n### 5.7 Dates and references\n")
+				Expect(ok).To(BeTrue())
+				_, rest, ok = strings.Cut(rest, "\n```sql\n")
+				Expect(ok).To(BeTrue())
+				block, _, ok := strings.Cut(rest, "```")
+				Expect(ok).To(BeTrue())
+				third, err := embedded.ReadFile("sql/0003_dates.sql")
+				Expect(err).NotTo(HaveOccurred())
+				Expect(string(third)).To(Equal(block))
+			})
+
 			DescribeTable("accepts a server", func(version int) {
 				good.version = version
 				Expect(good.check()).To(Succeed())
@@ -254,29 +283,39 @@ var _ = Describe("Apply", func() {
 			withDatabase()
 
 			It("creates the schema and records the files", func() {
-				Expect(Apply(ctx, owner)).To(Equal(2))
-				Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
+				Expect(Apply(ctx, owner)).To(Equal(3))
+				Expect(read[int](ctx, admins, tableCount)).To(Equal(12))
 				// The files as they were merged. A change to one can't be repaired by a new hash.
 				Expect(list(ctx, admins, "SELECT version || ' ' || name || ' ' || encode(sha256, 'hex') FROM schema_migrations ORDER BY version")).
 					To(Equal([]string{
 						"1 0001_initial 8eead461ed74158f6d266942575de4007fb5fcf0532d26be23671c3d9f9f25d9",
 						"2 0002_pruning 60d86cdaaf502da6e94231cb654d27f637630c84d0ecb1447ea69ccc31309e22",
+						"3 0003_dates 350c489138c8f038f287db64bcf7a68f1fef3f6cfad3343fb1a389132ce5fdc3",
 					}))
 				Expect(list(ctx, admins, "SELECT DISTINCT tableowner::text FROM pg_tables WHERE schemaname = 'public'")).
 					To(Equal([]string{"ledger_owner"}))
 			})
 
-			It("upgrades a cell of the first schema that has data", func() {
+			It("upgrades a cell of the first schema that has data to the second", func() {
 				Expect(apply(ctx, owner, with())).To(Equal(1))
-				run(ctx, admins, base)
-				Expect(Apply(ctx, owner)).To(Equal(1))
+				run(ctx, admins, cellRows+oldRows)
+				Expect(apply(ctx, owner, upTo(2))).To(Equal(1))
 				Expect(read[int](ctx, admins, fence)).To(Equal(2))
 				Expect(read[int](ctx, admins, "SELECT count(*) FROM idempotency")).To(Equal(1))
 				Expect(read[bool](ctx, admins, "SELECT indisvalid FROM pg_index WHERE indexrelid = 'idempotency_created_at'::regclass")).To(BeTrue())
 			})
 
+			It("upgrades a cell of the second schema that has no account", func() {
+				Expect(apply(ctx, owner, upTo(2))).To(Equal(2))
+				run(ctx, admins, cellRows)
+				Expect(Apply(ctx, owner)).To(Equal(1))
+				Expect(read[int](ctx, admins, fence)).To(Equal(2))
+				Expect(list(ctx, admins, "SELECT bucket || ' ' || last_account FROM cell_buckets ORDER BY bucket")).To(Equal([]string{"0 0", "217 2", "4113 1"}))
+				Expect(read[int](ctx, admins, "SELECT count(*) FROM banks")).To(Equal(0))
+			})
+
 			It("does nothing the second time, and leaves the epoch alone", func() {
-				Expect(Apply(ctx, owner)).To(Equal(2))
+				Expect(Apply(ctx, owner)).To(Equal(3))
 				run(ctx, admins, setUp)
 				Expect(Apply(ctx, owner)).To(Equal(0))
 				Expect(read[int](ctx, admins, fence)).To(Equal(4))
@@ -394,6 +433,22 @@ var _ = Describe("Apply", func() {
 				_, err := Apply(ctx, connect(ctx, writeLogin, name))
 				Expect(code(err)).To(Equal("42501"))
 			})
+
+			DescribeTable("refuses dates for a cell of the second schema that has", func(rows, sqlstate, name string) {
+				Expect(apply(ctx, owner, upTo(2))).To(Equal(2))
+				run(ctx, admins, cellRows+rows)
+				_, err := Apply(ctx, owner)
+				var pg *pgconn.PgError
+				Expect(errors.As(err, &pg)).To(BeTrue())
+				Expect(pg.Code + " " + pg.ConstraintName + pg.ColumnName).To(Equal(sqlstate + " " + name))
+				Expect(read[int](ctx, admins, newest)).To(Equal(2))
+				Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
+				Expect(read[int](ctx, admins, fence)).To(Equal(1))
+			},
+				Entry("accounts, a transaction and its entry", oldRows, "23503", "account_bank"),
+				Entry("one account", "INSERT INTO accounts (id, tenant, customer, currency) VALUES (217000000000001, 'bank-x', 'c1', 'USD')", "23503", "account_bank"),
+				Entry("one transaction", "INSERT INTO transactions VALUES ("+id1+", 'bank-x', 'posting', 5, 'USD', "+hash+", 1)", "23502", "business_date"),
+			)
 
 			It("refuses a file that has changed", func() {
 				Expect(apply(ctx, owner, with("SELECT 1", "SELECT 2"))).To(Equal(3))
@@ -519,7 +574,7 @@ var _ = Describe("Apply", func() {
 
 				ctx, cancel = context.WithTimeout(context.Background(), waitLimit)
 				run(ctx, admins, unlock)
-				Expect(Apply(ctx, second)).To(Equal(2))
+				Expect(Apply(ctx, second)).To(Equal(3))
 			})
 
 			It("says that the outcome is unknown when the answer to the commit is lost", func() {
@@ -531,7 +586,7 @@ var _ = Describe("Apply", func() {
 				n, err := Apply(ctx, open(ctx, cfg))
 				Expect(err).To(MatchError(ContainSubstring("outcome unknown")))
 				Expect(n).To(Equal(0))
-				Expect(read[int](ctx, admins, tableCount)).To(Equal(11), "it was committed")
+				Expect(read[int](ctx, admins, tableCount)).To(Equal(12), "it was committed")
 				Expect(Apply(ctx, owner)).To(Equal(0))
 			})
 		})
@@ -544,9 +599,9 @@ var _ = Describe("Apply", func() {
 		It("ignores the login's own search path", func() {
 			run(ctx, admins, "CREATE SCHEMA other AUTHORIZATION ledger_owner")
 			run(ctx, owner, "SET search_path = other")
-			Expect(Apply(ctx, owner)).To(Equal(2))
+			Expect(Apply(ctx, owner)).To(Equal(3))
 			Expect(read[string](ctx, owner, "SHOW search_path")).To(Equal("other"), "the search path wasn't given back")
-			Expect(read[int](ctx, admins, tableCount)).To(Equal(11))
+			Expect(read[int](ctx, admins, tableCount)).To(Equal(12))
 		})
 
 		It("waits for the disk, whatever the login's own setting is", func() {
